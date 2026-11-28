@@ -105,7 +105,7 @@ final class AcarsTests: XCTestCase {
         XCTAssertEqual(cfb.direction, .downlink)
         let dr1 = try XCTUnwrap(f.messages.first { $0.text.contains("USADCXA") })
         XCTAssertEqual(dr1.time, Self.date("2026-11-26T20:37:04.760Z"), "first heard")
-        XCTAssertEqual(dr1.plainLabel, "Datalink message")
+        XCTAssertEqual(dr1.plainLabel, "CPDLC disconnection", "FANS-1/A relayed through H1 is named like label BA")
         XCTAssertEqual(dr1.link, "VDL2")
     }
 
@@ -186,7 +186,7 @@ final class AcarsTests: XCTestCase {
         XCTAssertEqual(AcarsDecoder.plainLabel("H1", text: "PWI/WD410,N47233E000445,349059"), "Wind data")
         XCTAssertEqual(AcarsDecoder.plainLabel("H1", text: "REQPOS037B"), "Position request")
         XCTAssertEqual(AcarsDecoder.plainLabel("H1", text: "RESREQ/AK,1158AF6"), "Acknowledgement")
-        XCTAssertEqual(AcarsDecoder.plainLabel("H1", text: "- #M1B/BA USADCXA.DR1.N114DU92B4"), "Datalink message")
+        XCTAssertEqual(AcarsDecoder.plainLabel("H1", text: "- #M1B/BA USADCXA.DR1.N114DU92B4"), "FMS message")
         XCTAssertEqual(AcarsDecoder.plainLabel("QA", text: ""), "Out report")
         XCTAssertEqual(AcarsDecoder.plainLabel("QB", text: ""), "Off report")
         XCTAssertEqual(AcarsDecoder.plainLabel("QC", text: ""), "On report")
@@ -199,7 +199,7 @@ final class AcarsTests: XCTestCase {
         XCTAssertEqual(AcarsDecoder.plainLabel("B1", text: ""), "Oceanic clearance request")
         XCTAssertEqual(AcarsDecoder.plainLabel("AA", text: ""), "ATC datalink (CPDLC)")
         XCTAssertEqual(AcarsDecoder.plainLabel(nil, text: ""), "Link frame")
-        XCTAssertEqual(AcarsDecoder.plainLabel("ZZ", text: ""), "Message")
+        XCTAssertEqual(AcarsDecoder.plainLabel("ZZ", text: ""), "Airline message")
     }
 
     func testDirectionAndLink() {

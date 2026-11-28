@@ -77,6 +77,55 @@ struct AcarsMessage: Identifiable, Equatable, Sendable {
     let position: GeoPoint?
     /// Link maintenance with nothing to read (keep-alives, link tests, empty frames).
     let isNoise: Bool
+    /// Nothing readable: link maintenance, or contents FlightDesk couldn't decode and that aren't
+    /// free text. Listed under "Show raw messages" rather than with the decoded ones.
+    let isRaw: Bool
+}
+
+/// Consecutive messages of the same kind, shown as one row with a count.
+struct AcarsMessageGroup: Identifiable, Equatable, Sendable {
+    /// Newest first; never empty.
+    let messages: [AcarsMessage]
+
+    var id: String { latest.id }
+    var latest: AcarsMessage { messages[0] }
+    var count: Int { messages.count }
+    /// What the messages are ("Position report").
+    var title: String { latest.plainLabel }
+}
+
+/// A flight's messages as the ACARS card shows them: decoded and readable ones by default,
+/// the rest behind "Show raw messages (N)". Each list is newest first, with runs of the same
+/// kind collapsed into one group.
+struct AcarsPresentation: Equatable, Sendable {
+    let visible: [AcarsMessageGroup]
+    let raw: [AcarsMessageGroup]
+
+    /// Messages in `visible`.
+    var visibleCount: Int { visible.reduce(0) { $0 + $1.count } }
+    /// Messages in `raw`, for "Show raw messages (N)".
+    var rawCount: Int { raw.reduce(0) { $0 + $1.count } }
+
+    init(_ messages: [AcarsMessage]) {
+        visible = Self.grouped(messages.filter { !$0.isRaw }, sameContent: true)
+        raw = Self.grouped(messages.filter(\.isRaw), sameContent: false)
+    }
+
+    /// Runs of neighbouring messages with the same label and kind; with `sameContent`, decoded
+    /// messages are only merged when they also say the same thing (three identical ATIS requests),
+    /// so position reports with different positions stay apart.
+    static func grouped(_ messages: [AcarsMessage], sameContent: Bool) -> [AcarsMessageGroup] {
+        var runs: [[AcarsMessage]] = []
+        for m in messages {
+            if let last = runs.last?.last, last.label == m.label, last.plainLabel == m.plainLabel,
+               !sameContent || (last.summary == m.summary && last.fields == m.fields && last.decodedText == m.decodedText) {
+                runs[runs.count - 1].append(m)
+            } else {
+                runs.append([m])
+            }
+        }
+        return runs.map(AcarsMessageGroup.init(messages:))
+    }
 }
 
 /// The flight Airframes.io is tracking for the aircraft, with its messages.
@@ -98,8 +147,11 @@ struct AcarsFlight: Equatable, Sendable {
     let messages: [AcarsMessage]
     /// The earliest report of each OOOI event.
     let times: [OOOIEvent: Date]
+    /// `messages` split into readable and raw groups for display.
+    let presentation: AcarsPresentation
 
-    /// Messages worth reading (or all of them).
+    /// Messages other than link maintenance (or all of them). The card uses `presentation`,
+    /// which also keeps undecoded messages back.
     func visibleMessages(showAll: Bool) -> [AcarsMessage] {
         showAll ? messages : messages.filter { !$0.isNoise }
     }
@@ -365,89 +417,136 @@ enum AcarsFlightMatcher {
 /// Plain-English decoding of ACARS messages. Label meanings follow ARINC 620; message texts are
 /// largely airline-defined, so only widely used, verifiable formats are decoded.
 enum AcarsDecoder {
-    /// Labels that only maintain the link.
-    static let noiseLabels: Set<String> = ["_d", "Q0", "SQ", "SA", "5V", "_\u{7F}"]
+    /// Labels that only maintain the link or report on it: keep-alives, link tests, beacons,
+    /// link status and performance (S1–S3), clock updates (Q3, 51, 52), undelivered-uplink
+    /// reports (HX) and "unable to process" replies (QX). Shown with the raw messages unless
+    /// something in them decoded.
+    static let noiseLabels: Set<String> = ["_d", "_\u{7F}", "Q0", "SQ", "SA", "5V", "S1", "S2", "S3", "Q3", "51", "52", "HX", "QX"]
+
+    /// What each ARINC 620 label carries, in plain English. Label meanings follow ARINC 620 and
+    /// the label lists published with acarsdec and Airframes' acars-decoder; airlines use some
+    /// labels for their own formats, so these are descriptions of the usual contents.
+    static let labelDescriptions: [String: String] = {
+        let groups: [(String, [String])] = [
+            ("Keep-alive", ["_d", "_\u{7F}"]),
+            ("Link test", ["Q0"]),
+            ("Ground station beacon", ["SQ"]),
+            ("Link status", ["SA"]),
+            ("VDL switch advisory", ["5V"]),
+            ("Link performance report", ["S1", "S2", "S3"]),
+            ("Airline ops", ["5Z"]),
+            ("Departure / arrival report", ["10"]),
+            ("In-range report", ["11"]),
+            ("Crew event report", ["12"]),
+            ("Position report", ["15", "16", "21", "22", "30", "57", "5R", "83"]),
+            ("Position / weather report", ["17"]),
+            ("ATIS report", ["19"]),
+            ("ATIS request", ["B9", "5D"]),
+            ("ETA report", ["1M", "4T", "Q1", "Q2", "3F"]),
+            ("Initialisation", ["20"]),
+            ("Loadsheet", ["23", "13"]),
+            ("Weather request", ["24", "27", "28", "2S", "5U"]),
+            ("SIGMET", ["26"]),
+            ("Weather report", ["31", "4P", "4S", "2U", "H2"]),
+            ("Landing / performance data", ["33"]),
+            ("Arrival message", ["39"]),
+            ("Fuel / position report", ["44"]),
+            ("Pilot report", ["46"]),
+            ("Cargo information", ["4M"]),
+            ("Clock update", ["51", "52", "Q3"]),
+            ("Voice contact request", ["54"]),
+            ("Diversion report", ["5Y", "QN"]),
+            ("Engine data", ["7A"]),
+            ("Position / progress report", ["80"]),
+            ("Crew / dispatch message", ["81", "82", "84", "85", "86", "87", "88", "89", "7B"]),
+            ("ATIS", ["8X", "A9"]),
+            ("Oceanic clearance", ["A1"]),
+            ("Departure clearance", ["A2", "A3"]),
+            ("Departure clearance readback", ["A4", "B4"]),
+            ("Position request", ["A5"]),
+            ("ADS-C request", ["A6"]),
+            ("ATC free text", ["A7", "B7"]),
+            ("ATC datalink (CPDLC)", ["AA", "BA"]),
+            ("Terminal weather", ["AB", "BB"]),
+            ("ATS facility notification", ["B0"]),
+            ("Oceanic clearance request", ["B1"]),
+            ("Oceanic clearance readback", ["B2"]),
+            ("Departure clearance request", ["B3"]),
+            ("Waypoint position report", ["B5"]),
+            ("ADS-C report", ["B6"]),
+            ("Departure slot", ["B8", "A8"]),
+            ("Cockpit printer message", ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "CA"]),
+            ("Icing report", ["H3"]),
+            ("Undelivered uplink", ["HX", "Q5"]),
+            ("Voice circuit busy", ["Q4"]),
+            ("Voice-to-data changeover", ["Q6"]),
+            ("Delay report", ["Q7"]),
+            ("Landing report", ["QK"]),
+            ("Arrival report", ["QL", "QM"]),
+            ("Unable to process", ["QX"]),
+            ("Command / response", ["RA", "RB"]),
+            ("Compressed airline message (MIAM)", ["MA"]),
+        ]
+        var table: [String: String] = [:]
+        for (description, labels) in groups { for l in labels { table[l] = description } }
+        return table
+    }()
+
+    /// Onboard systems that address H1 messages ("#CFB…": the central fault display), by their
+    /// two-character ARINC 620 sublabel.
+    static let h1Systems: [String: String] = [
+        "M1": "FMS message", "M2": "FMS message", "M3": "FMS message",
+        "CF": "Maintenance report",
+        "DF": "Aircraft condition report",
+    ]
 
     /// What a message is, from its label and (for H1, the terminal message label) its text.
     static func plainLabel(_ label: String?, text: String) -> String {
         guard let label else { return "Link frame" }
-        if label == "H1" { return h1Kind(core(text)) }
+        if label == "H1" { return h1Kind(text) }
         if let event = oooiEvent(label) { return "\(event.title) report" }
-        switch label {
-        case "_d", "_\u{7F}": return "Keep-alive"
-        case "Q0": return "Link test"
-        case "SQ": return "Ground station beacon"
-        case "SA": return "Link status"
-        case "5V": return "VDL switch advisory"
-        case "5Z": return "Airline ops"
-        case "10": return "Departure / arrival report"
-        case "11": return "In-range report"
-        case "12": return "Crew event report"
-        case "15", "16", "21", "22", "30", "57", "5R": return "Position report"
-        case "17": return "Position / weather report"
-        case "19": return "ATIS report"
-        case "B9", "5D": return "ATIS request"
-        case "1M", "4T", "Q1", "Q2", "3F": return "ETA report"
-        case "20": return "Initialisation"
-        case "23", "13": return "Loadsheet"
-        case "24", "27", "28", "2S", "5U": return "Weather request"
-        case "26": return "SIGMET"
-        case "31", "4P", "4S", "2U", "H2": return "Weather report"
-        case "33": return "Landing / performance data"
-        case "39": return "Arrival message"
-        case "44": return "Fuel / position report"
-        case "46": return "Pilot report"
-        case "4M": return "Cargo information"
-        case "51", "52", "Q3": return "Clock update"
-        case "54": return "Voice contact request"
-        case "5Y", "QN": return "Diversion report"
-        case "7A": return "Engine data"
-        case "80", "83": return "Position / progress report"
-        case "81", "82", "84", "85", "86", "87", "88", "89", "7B": return "Crew / dispatch message"
-        case "8X", "A9": return "ATIS"
-        case "A1": return "Oceanic clearance"
-        case "A2", "A3": return "Departure clearance"
-        case "A4", "B4": return "Departure clearance readback"
-        case "A5": return "Position request"
-        case "A6": return "ADS-C request"
-        case "A7", "B7": return "ATC free text"
-        case "AA", "BA": return "ATC datalink (CPDLC)"
-        case "AB", "BB": return "Terminal weather"
-        case "B0": return "ATS facility notification"
-        case "B1": return "Oceanic clearance request"
-        case "B2": return "Oceanic clearance readback"
-        case "B3": return "Departure clearance request"
-        case "B5": return "Waypoint position report"
-        case "B6": return "ADS-C report"
-        case "B8", "A8": return "Departure slot"
-        case "C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "CA": return "Cockpit printer message"
-        case "H3": return "Icing report"
-        case "HX", "Q5": return "Undelivered uplink"
-        case "Q4": return "Voice circuit busy"
-        case "Q6": return "Voice-to-data changeover"
-        case "Q7": return "Delay report"
-        case "QK": return "Landing report"
-        case "QL", "QM": return "Arrival report"
-        case "QX": return "Unable to process"
-        case "RA", "RB": return "Command / response"
-        case "S1", "S2", "S3": return "Link performance report"
-        default: return "Message"
-        }
+        return labelDescriptions[label] ?? "Airline message"
     }
 
-    /// H1 carries messages to and from onboard systems; the leading command says which.
-    private static func h1Kind(_ core: String) -> String {
+    /// H1 carries messages to and from onboard systems: the leading command says what it is,
+    /// else the system that sent it ("#CFB" → maintenance report).
+    private static func h1Kind(_ text: String) -> String {
+        let core = core(text)
         let kinds: [(String, String)] = [
             ("REQPWI", "Wind data request"), ("PWI", "Wind data"),
             ("REQPOS", "Position request"), ("POS", "Position report"),
             ("REQPRG", "Progress report request"), ("PRG", "Progress report"),
             ("REQFPN", "Flight plan request"), ("FPN", "Flight plan"),
             ("REQPER", "Performance data request"), ("PER", "Performance data"),
+            ("REQWX", "Weather request"),
             ("RES", "Acknowledgement"),
-            ("FLR", "Fault report"), ("WRN", "Warning report"),
+            ("FLR", "Fault report"), ("WRN", "Warning report"), ("OHMA", "Maintenance report"),
+            ("FTX", "Free text"),
         ]
         for (prefix, kind) in kinds where core.hasPrefix(prefix) { return kind }
-        return "Datalink message"
+        if let system = h1System(text), let kind = h1Systems[system] { return kind }
+        return "Onboard system message"
+    }
+
+    /// The sublabel of an H1 message addressed to or from an onboard system ("- #CFB…" → "CF").
+    static func h1System(_ text: String) -> String? {
+        var s = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if s.hasPrefix("- ") { s = s.dropFirst(2) }
+        guard s.hasPrefix("#"), s.count > 4 else { return nil }
+        let tag = s.dropFirst().prefix(3)
+        guard tag.last == "B", tag.dropLast().allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return String(tag.prefix(2))
+    }
+
+    /// Text a person wrote ("FTX01.IAHKOBA NO PROBS C U SOON"): at least three words of letters,
+    /// one of four letters or more, making up at least half the text. Machine formats (packed
+    /// positions, hex, CSV) fail this, so they stay with the raw messages.
+    static func isFreeText(_ core: String) -> Bool {
+        let tokens = core.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 3 else { return false }
+        let words = tokens.map { $0.trimmingCharacters(in: .punctuationCharacters) }
+            .filter { $0.count >= 2 && $0.allSatisfy { $0.isASCII && $0.isLetter } }
+        return words.count >= 3 && words.contains { $0.count >= 4 } && words.count * 2 >= tokens.count
     }
 
     /// The OOOI event a label reports (ARINC 620 Q-labels).
@@ -596,8 +695,8 @@ extension AcarsMessage {
         let label = m.label.flatMap { $0.isEmpty ? nil : $0 }
         let oooi = AcarsDecoder.oooi(label: label, text: core, sent: m.timestamp)
         let report = label == "H1" ? AcarsRouteParser.report(in: core, sent: m.timestamp) : nil
-        let position = report?.position?.point ?? AcarsDecoder.position(in: core)
         let content = AcarsContentDecoder.decode(label: label, core: core, sent: m.timestamp, route: report)
+        let position = report?.position?.point ?? content?.position ?? AcarsDecoder.position(in: core)
 
         id = String(m.id)
         time = m.timestamp
@@ -614,7 +713,9 @@ extension AcarsMessage {
         event = oooi.map { OOOIReport(kind: $0.kind, time: $0.time) }
         routeReport = report
         self.position = position
-        isNoise = label == nil || AcarsDecoder.noiseLabels.contains(label ?? "") || core.isEmpty
+        let decoded = content?.isDecoded ?? false
+        isNoise = label == nil || core.isEmpty || (AcarsDecoder.noiseLabels.contains(label ?? "") && !decoded)
+        isRaw = isNoise || !(decoded || oooi != nil || (content == nil && position != nil) || AcarsDecoder.isFreeText(core))
     }
 
     /// "03:34Z".
@@ -643,7 +744,7 @@ extension AcarsMessage {
                             fields: fields.count >= other.fields.count ? fields : other.fields,
                             summary: fuller.summary ?? summary ?? other.summary, decodedText: fuller.decodedText ?? decodedText ?? other.decodedText,
                             event: event ?? other.event, routeReport: fuller.routeReport ?? routeReport ?? other.routeReport,
-                            position: position ?? other.position, isNoise: isNoise && other.isNoise)
+                            position: position ?? other.position, isNoise: isNoise && other.isNoise, isRaw: isRaw && other.isRaw)
     }
 }
 
@@ -675,6 +776,7 @@ extension AcarsFlight {
         messagesCount = max(f.messagesCount ?? 0, unique.count)
         messages = unique
         self.times = times
+        presentation = AcarsPresentation(unique)
     }
 
     /// The departure and destination as a route (with `scheduled`'s airline and number), when
@@ -737,9 +839,10 @@ actor AcarsService {
     private let fileURL: URL
     private let session: URLSession
 
-    init(directory: URL = Shared.containerURL) {
+    /// `session` is for tests; the default counts requests in `ApiBudget`.
+    init(directory: URL = Shared.containerURL, session: URLSession? = nil) {
         fileURL = directory.appendingPathComponent("acars-airframes.json")
-        session = Net.session(Net.configuration(request: 10, resource: 30))
+        self.session = session ?? Net.session(Net.configuration(request: 10, resource: 30))
     }
 
     /// Advances `cursor` for the aircraft `hex` flying as `callsign` (scheduled as `flightNumber`)
@@ -757,7 +860,15 @@ actor AcarsService {
         guard let airframe = c.airframeID else { return (.unknownAircraft, c) }
 
         if Self.isListDue(c, now: now) {
-            let flights = try await flightList(airframe: airframe)
+            let flights: [AirframesAPI.FlightSummary]
+            do {
+                flights = try await flightList(airframe: airframe)
+            } catch AcarsError.http(404) {
+                // The airframe record is gone: remember that like any other unknown aircraft.
+                store(Entry(id: nil, at: now), for: key)
+                c.airframeID = nil
+                return (.unknownAircraft, c)
+            }
             c.listCheckedAt = now
             let pick = AcarsFlightMatcher.current(in: flights, callsign: callsign, flightNumber: flightNumber,
                                                   position: position, now: now)
@@ -768,9 +879,16 @@ actor AcarsService {
         }
         guard let id = c.flightID else { return (.noFlight, c) }
         if let t = c.messagesFetchedAt, now.timeIntervalSince(t) < Self.messagesInterval { return (nil, c) }
-        let flight = try await flight(id: id, aircraftHex: key)
-        c.messagesFetchedAt = now
-        return (.flight(flight), c)
+        do {
+            let flight = try await flight(id: id, aircraftHex: key)
+            c.messagesFetchedAt = now
+            return (.flight(flight), c)
+        } catch AcarsError.http(404) {
+            // No messages for that flight record (yet): nothing heard, not a failure. Wait the
+            // usual interval before asking again.
+            c.messagesFetchedAt = now
+            return (.noFlight, c)
+        }
     }
 
     /// Whether the airframe's flight list should be re-read.
@@ -849,13 +967,21 @@ actor AcarsService {
     }
 
     /// Airframes' id for the aircraft (`hex` lowercase), from the cache or by lookup. Airframes
-    /// stores most addresses in uppercase and some in lowercase, and its lookup is exact.
-    private func airframeID(hex: String, now: Date) async throws -> Int? {
+    /// stores most addresses in uppercase and some in lowercase, and its lookup is exact. An
+    /// empty body or a 404 means it has never heard the aircraft; that answer is cached for
+    /// `missLifetime` (on disk, shared with the widget), so it isn't asked again every poll.
+    func airframeID(hex: String, now: Date) async throws -> Int? {
         loadIfNeeded()
         if let e = entries?[hex], Self.isFresh(e, now: now) { return e.id }
         var found: Int?
         for variant in [hex.uppercased(), hex] {
-            if let a = try AirframesAPI.decode(AirframesAPI.Airframe.self, from: try await get(["airframes", "icao", variant])) {
+            let data: Data
+            do {
+                data = try await get(["airframes", "icao", variant])
+            } catch AcarsError.http(404) {
+                continue
+            }
+            if let a = try AirframesAPI.decode(AirframesAPI.Airframe.self, from: data) {
                 found = a.id
                 break
             }

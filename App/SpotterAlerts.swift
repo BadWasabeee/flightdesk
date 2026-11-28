@@ -7,8 +7,12 @@ import UserNotifications
 
 /// Spotter alerts: runs `SpotterEngine` on every flight list the app fetches, posts local notifications,
 /// keeps the plane-alert-db cache fresh, and drives the optional menu-bar readout.
+///
+/// Notification permission is only ever requested by an explicit action: `turnOnAlerts()` (the
+/// in-list opt-in card and Settings › Alerts) or switching a rule on in Settings. `process(_:)`
+/// never asks; while permission is undecided it records the first alert as `optInOffer`.
 @MainActor
-final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterDelegate, NotificationAuthorizing {
     static let shared = SpotterAlerts()
 
     @Published var settings = SpotterSettings.decode(Shared.defaults.data(forKey: SpotterSettings.key)) {
@@ -26,6 +30,16 @@ final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterD
     @Published private(set) var lastTestResult = ""
     /// Aircraft currently silenced with "Mute for 24 Hours".
     @Published private(set) var mutedCount = 0
+    /// The first alert found while notification permission was undecided: the example for the
+    /// in-list "Want alerts like this?" card. Cleared once permission is decided.
+    @Published private(set) var optInOffer: AlertOptInOffer?
+    /// The user chose Not Now on the opt-in card; Settings › Alerts still offers Turn On.
+    @Published private(set) var optInDismissed = Shared.defaults.bool(forKey: AlertGate.dismissedKey)
+
+    /// Whether a list should show `AlertOptInCard` now.
+    var showsOptInCard: Bool {
+        AlertGate.showsOffer(optInOffer, permission: authorization.permission, dismissed: optInDismissed)
+    }
 
     /// Called after settings change (the menu-bar readout listens).
     var onChange: (() -> Void)?
@@ -72,9 +86,17 @@ final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterD
             SpotterEngine.evaluate(flights, settings: settings, db: database, squawk: \.squawk), settings.quietHours, at: now)
         guard !candidates.isEmpty else { return }
         Task {
-            await refreshAuthorization()
-            if authorization == .notDetermined { await requestAuthorizationIfNeeded() }
-            guard authorization.canNotify else { return }       // don't burn dedupe slots while notifications are off
+            // Never prompts: an undecided permission turns the first alert into the in-list offer.
+            switch await AlertGate.admit(candidates: candidates.count, authorizer: self) {
+            case .post: break
+            case .offerOptIn:
+                if optInOffer == nil, let first = candidates.first {
+                    optInOffer = AlertOptInOffer(title: first.title, subtitle: first.subtitle)
+                }
+                return
+            case .drop:
+                return      // don't burn dedupe slots while notifications are off
+            }
             ledger.prune(now: now)
             mutedCount = ledger.mutedCount(now: now)
             let fresh = ledger.admit(candidates, now: now)
@@ -146,13 +168,41 @@ final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterD
 
     func refreshAuthorization() async {
         authorization = await center.notificationSettings().authorizationStatus
+        if authorization != .notDetermined { optInOffer = nil }
     }
 
+    /// Shows the system prompt if permission is undecided. Only call from an explicit user action.
     func requestAuthorizationIfNeeded() async {
+        await AlertGate.turnOn(authorizer: self)
+    }
+
+    /// "Turn On Alerts" (the in-list card and Settings › Alerts): asks for permission when it's
+    /// undecided, and makes sure at least the default rules are on.
+    func turnOnAlerts() async {
+        if settings.activeRules.isEmpty {
+            settings.emergencies = true
+            settings.diversions = true
+        }
+        await AlertGate.turnOn(authorizer: self)
+        optInOffer = nil
+    }
+
+    /// "Not Now" on the in-list card: it doesn't come back (Settings › Alerts still can turn alerts on).
+    func dismissOptIn() {
+        optInDismissed = true
+        Shared.defaults.set(true, forKey: AlertGate.dismissedKey)
+    }
+
+    // NotificationAuthorizing
+
+    func currentPermission() async -> NotificationPermission {
         await refreshAuthorization()
-        guard authorization == .notDetermined else { return }
+        return authorization.permission
+    }
+
+    func requestPermission() async -> NotificationPermission {
         _ = try? await center.requestAuthorization(options: [.alert, .sound])
-        await refreshAuthorization()
+        return await currentPermission()
     }
 
     func openNotificationSettings() {
@@ -257,6 +307,14 @@ final class SpotterAlerts: NSObject, ObservableObject, UNUserNotificationCenterD
 
 extension UNAuthorizationStatus {
     var canNotify: Bool { self == .authorized || self == .provisional }
+
+    var permission: NotificationPermission {
+        switch self {
+        case .notDetermined: .notDetermined
+        case .authorized, .provisional: .allowed
+        default: .denied
+        }
+    }
 }
 
 // MARK: - App wiring (status-item readout + data hooks)

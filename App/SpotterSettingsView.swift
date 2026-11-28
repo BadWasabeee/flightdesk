@@ -68,7 +68,8 @@ struct SpotterSettingsView: View {
                     Button("Settings") { alerts.openNotificationSettings() }
                     #endif
                 default:
-                    Button("Allow…") { Task { await alerts.requestAuthorizationIfNeeded() } }
+                    Button("Turn On Alerts") { Task { await alerts.turnOnAlerts() } }
+                        .help("Asks \(Self.system) to allow FlightDesk’s notifications")
                 }
             }
             .accessibilityElement(children: .combine)
@@ -116,7 +117,7 @@ struct SpotterSettingsView: View {
             return "Turn on notifications for FlightDesk in Settings to get alerts."
             #endif
         default:
-            return "\(Self.system) asks once, the first time an alert rule is on."
+            return "FlightDesk won’t send alerts until you turn them on. \(Self.system) asks once."
         }
     }
 

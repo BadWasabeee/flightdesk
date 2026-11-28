@@ -150,7 +150,7 @@ final class AcarsDecoderTests: XCTestCase {
         XCTAssertEqual(adsc.plainLabel, "ADS-C periodic report")
         XCTAssertTrue(try XCTUnwrap(value(adsc, "Position")).hasPrefix("48.330° N, 4.002° E"))
         XCTAssertEqual(value(adsc, "Altitude"), "\(24_352.formatted()) ft")
-        XCTAssertEqual(value(adsc, "Time"), "58:30.6 past the hour")
+        XCTAssertEqual(value(adsc, "Time"), "03:58:30Z", "the hour comes from when the report was sent")
         // A corrupted body fails the CRC: named, not decoded.
         let bad = try message("B6", "/MLOCAYA.ADS.F-OLRB07225E4816C485F236DA9F2146")
         XCTAssertEqual(bad.plainLabel, "ADS-C report (encoded)")

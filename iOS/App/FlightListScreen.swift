@@ -7,6 +7,7 @@ struct FlightListScreen: View {
     @ObservedObject var radar: RadarModel
     @ObservedObject private var log = SpottingLogStore.shared
     @ObservedObject private var router = AppRouter.shared
+    @ObservedObject private var alerts = SpotterAlerts.shared
     @Environment(\.displayOptions) private var o
 
     private var flights: [Flight] { FlightListFilter.apply(radar.flights, query: radar.query, sort: radar.sort) }
@@ -15,6 +16,14 @@ struct FlightListScreen: View {
     var body: some View {
         let shown = flights
         List {
+            if alerts.showsOptInCard, !shown.isEmpty {
+                // "Want alerts like this?": FlightDesk found something to alert about, but
+                // notifications aren't set up. Its Turn On button is what asks for permission.
+                AlertOptInCard()
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+            }
             if !shown.isEmpty {
                 Section {
                     ForEach(shown) { f in
@@ -57,11 +66,16 @@ struct FlightListScreen: View {
             Text(summary(shown: shown)).monospacedDigit()
             Spacer()
             if let t = radar.updated {
-                Text(t, style: .time).foregroundStyle(.tertiary)
+                Text(Self.updatedText(t)).foregroundStyle(.secondary)
             }
         }
         .font(.footnote)
         .textCase(nil)
+    }
+
+    /// "Updated 18:02": when the list last refreshed, in the viewer's time format.
+    static func updatedText(_ date: Date) -> String {
+        "Updated \(date.formatted(date: .omitted, time: .shortened))"
     }
 
     private func summary(shown: Int) -> String {

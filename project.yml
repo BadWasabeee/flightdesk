@@ -125,6 +125,8 @@ targets:
       - path: App/RadarModel.swift
       - path: App/FlightRowViews.swift
       - path: App/FlightDetailView.swift
+      - path: App/AcarsCardView.swift
+      - path: App/AlertOptInCard.swift
       - path: App/SettingsView.swift
       - path: App/SpotterSettingsView.swift
       - path: App/SpotterAlerts.swift
