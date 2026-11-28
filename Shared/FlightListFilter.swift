@@ -79,12 +79,13 @@ enum FlightListFilter {
 
 // MARK: - Row text
 
-/// Climbing, descending or level, from the vertical rate (±300 ft/min dead band).
+/// Climbing, descending or level, from the vertical rate (±`MeasureFormat.levelFPM` dead band).
 enum ClimbState: Equatable {
     case climbing, descending, level
 
     init(verticalRate: Double) {
-        self = verticalRate > 300 ? .climbing : verticalRate < -300 ? .descending : .level
+        let band = MeasureFormat.levelFPM
+        self = verticalRate > band ? .climbing : verticalRate < -band ? .descending : .level
     }
 }
 
@@ -113,12 +114,9 @@ enum FlightRowText {
         return f.looksLikeAirline ? f.callsign : "Private / general aviation"
     }
 
-    /// Vertical speed for the inspector: "+1,800 ft/min" / "−4.2 m/s", or "Level".
+    /// Vertical speed for the inspector: "+1,800 fpm" / "−4.2 m/s", or "Level". See `MeasureFormat.verticalSpeed`.
     static func verticalSpeed(_ rate: Double, units: UnitSystem) -> String {
-        guard ClimbState(verticalRate: rate) != .level else { return "Level" }
-        let sign = rate > 0 ? "+" : "−"
-        if units == .metric { return sign + String(format: "%.1f m/s", abs(rate) * 0.00508) }
-        return sign + "\((Int(abs(rate) / 50) * 50).formatted()) ft/min"
+        MeasureFormat.verticalSpeed(rate, units: units)
     }
 
     /// VoiceOver label: who the aircraft is.

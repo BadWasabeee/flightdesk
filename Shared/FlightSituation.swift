@@ -16,6 +16,10 @@ enum FlightSituation: Codable, Equatable {
     case diverting(to: Airport, scheduled: Airport)
     /// Descending back toward the airport it departed from.
     case returning(to: Airport)
+    /// Landing somewhere other than the scheduled destination, on evidence too weak to call a
+    /// diversion (the operator's hub, or a schedule alone that may be one leg of several). Shown
+    /// neutrally and never alerted.
+    case landingElsewhere(at: Airport, scheduled: Airport)
     /// Flying a holding pattern (detail view only, from its live trail).
     case holding
 
@@ -24,6 +28,8 @@ enum FlightSituation: Codable, Equatable {
         case critical
         /// Diversions, returns, radio failure and holding (shown in orange).
         case caution
+        /// Worth knowing but not unusual (shown in grey).
+        case info
     }
 
     // MARK: Detection thresholds
@@ -38,6 +44,11 @@ enum FlightSituation: Codable, Equatable {
     static let returnRadiusNM = 120.0
     /// "Heading toward" an airport: within this many degrees of the bearing to it.
     static let towardDegrees = 40.0
+
+    /// Two airports this far apart or less, by detour off the scheduled great circle, could be
+    /// legs of one multi-leg flight number: a fraction of the scheduled distance, with a floor.
+    static let multiLegDetourFraction = 0.35
+    static let multiLegDetourFloorNM = 150.0
 
     // MARK: Detection
 
@@ -88,6 +99,44 @@ enum FlightSituation: Codable, Equatable {
         return .diverting(to: landing, scheduled: r.to)
     }
 
+    /// What is known about a flight's route beyond the airline schedule (adsbdb), which stores
+    /// one origin and destination per callsign and so is often a different leg or stale.
+    struct Evidence: Equatable {
+        /// The departure airport is known from a recorded track (or a correction learned from one).
+        var departureConfirmed = false
+        /// The aircraft reported its destination over ACARS and it matches the scheduled one.
+        var acarsConfirmsDestination = false
+
+        /// Only the airline schedule: no recorded track and no ACARS.
+        var isScheduleOnly: Bool { !departureConfirmed && !acarsConfirmsDestination }
+    }
+
+    /// Decides how strongly to state a raw `.diverting` signal from `path(for:route:departedFrom:)`.
+    /// Landing at one of the operator's hubs (unless ACARS confirmed the scheduled destination),
+    /// or at an airport that could be an intermediate stop when only the schedule is known,
+    /// becomes the neutral `.landingElsewhere`. Every other situation passes through unchanged.
+    static func assess(_ raw: FlightSituation?, flight f: Flight, route r: RouteInfo, evidence: Evidence) -> FlightSituation? {
+        guard case .diverting(let landing, let scheduled)? = raw else { return raw }
+        if OperatorHubs.isHub(landing, for: f), !evidence.acarsConfirmsDestination {
+            return .landingElsewhere(at: landing, scheduled: scheduled)
+        }
+        if evidence.isScheduleOnly, couldBeIntermediateStop(landing, on: r) {
+            return .landingElsewhere(at: landing, scheduled: scheduled)
+        }
+        return raw
+    }
+
+    /// Whether `stop` could be a scheduled intermediate stop on `r` (e.g. ORD on AUS→ORD→EWR,
+    /// which adsbdb stores as AUS→EWR): nearer each end than the ends are to each other, and not
+    /// far off the direct route.
+    static func couldBeIntermediateStop(_ stop: Airport, on r: RouteInfo) -> Bool {
+        let total = FlightService.gcDistance(r.from.lat, r.from.lon, r.to.lat, r.to.lon)
+        let first = FlightService.gcDistance(r.from.lat, r.from.lon, stop.lat, stop.lon)
+        let second = FlightService.gcDistance(stop.lat, stop.lon, r.to.lat, r.to.lon)
+        guard first < total, second < total else { return false }
+        return first + second - total <= max(multiLegDetourFloorNM, total * multiLegDetourFraction)
+    }
+
     /// Whether a live trail shows a holding pattern: the track turning through at least 300° in
     /// one direction within the last 8 minutes.
     static func isHolding(trail: [TimedPoint], now: Date = Date()) -> Bool {
@@ -114,6 +163,7 @@ enum FlightSituation: Codable, Equatable {
         switch self {
         case .hijack, .emergency: .critical
         case .radioFailure, .diverting, .returning, .holding: .caution
+        case .landingElsewhere: .info
         }
     }
 
@@ -126,10 +176,11 @@ enum FlightSituation: Codable, Equatable {
         case .diverting: "arrow.triangle.turn.up.right.diamond.fill"
         case .returning: "arrow.uturn.backward"
         case .holding: "arrow.triangle.2.circlepath"
+        case .landingElsewhere: "airplane.arrival"
         }
     }
 
-    /// Label text: "Emergency · 7700", "Diverting to MKE".
+    /// Label text: "Emergency · 7700", "Diverting to MKE", "Landing at ORD (schedule said EWR)".
     var title: String {
         switch self {
         case .hijack: "Hijack · 7500"
@@ -138,6 +189,7 @@ enum FlightSituation: Codable, Equatable {
         case .diverting(let to, _): "Diverting to \(to.code)"
         case .returning(let to): "Returning to \(to.code)"
         case .holding: "Holding"
+        case .landingElsewhere(let at, let scheduled): "Landing at \(at.code) (schedule said \(scheduled.code))"
         }
     }
 
@@ -150,6 +202,7 @@ enum FlightSituation: Codable, Equatable {
         case .diverting(let to, _): "DIVERT \(to.code)"
         case .returning(let to): "RETURN \(to.code)"
         case .holding: "HOLDING"
+        case .landingElsewhere(let at, _): "LANDING \(at.code)"
         }
     }
 
@@ -162,8 +215,22 @@ enum FlightSituation: Codable, Equatable {
         case .diverting(let to, _): "Diverting to \(Self.spokenName(to))"
         case .returning(let to): "Returning to \(Self.spokenName(to))"
         case .holding: "Holding"
+        case .landingElsewhere(let at, _): "Landing at \(Self.spokenName(at))"
         }
     }
+
+    /// Notification title, naming what changed: "Diverting to Chicago (ORD) instead of Newark",
+    /// "Returning to Chicago (ORD)", "Emergency". Nil for situations that never alert.
+    var alertTitle: String? {
+        switch self {
+        case .diverting(let to, let scheduled): "Diverting to \(Self.spokenName(to)) instead of \(scheduled.city.isEmpty ? scheduled.code : scheduled.city)"
+        case .landingElsewhere: nil
+        default: headline
+        }
+    }
+
+    /// Whether a spotter alert may fire for it: everything except the neutral `.landingElsewhere`.
+    var isAlertable: Bool { severity != .info }
 
     /// VoiceOver text: "Emergency, squawking 7700", "Diverting to Milwaukee (MKE) instead of Denver (DEN)".
     var spoken: String {
@@ -174,13 +241,14 @@ enum FlightSituation: Codable, Equatable {
         case .diverting(let to, let scheduled): "Diverting to \(Self.spokenName(to)) instead of \(Self.spokenName(scheduled))"
         case .returning(let to): "Returning to \(Self.spokenName(to))"
         case .holding: "Holding"
+        case .landingElsewhere(let at, let scheduled): "Landing at \(Self.spokenName(at)); the schedule said \(Self.spokenName(scheduled))"
         }
     }
 
     /// Where the flight is now heading instead of its scheduled destination, if that changed.
     var newDestination: Airport? {
         switch self {
-        case .diverting(let to, _), .returning(let to): to
+        case .diverting(let to, _), .returning(let to), .landingElsewhere(let to, _): to
         default: nil
         }
     }

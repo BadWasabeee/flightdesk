@@ -298,25 +298,14 @@ struct FlightTrack: Equatable, Sendable {
 /// they can be unit-tested.
 enum DetailFormat {
     /// Distance with sensible precision: one decimal under 10, whole grouped numbers above
-    /// ("6,424 nm", "3.7 nm").
+    /// ("6,424 nm", "3.7 nm"). See `MeasureFormat.distance`.
     static func distance(_ nm: Double, units: UnitSystem, locale: Locale = .autoupdatingCurrent) -> String {
-        let metric = units == .metric
-        let value = max(0, metric ? nm * 1.852 : nm)
-        let number = value < 9.95
-            ? value.formatted(.number.precision(.fractionLength(1)).locale(locale))
-            : Int(value.rounded()).formatted(.number.locale(locale))
-        return "\(number) \(metric ? "km" : "nm")"
+        MeasureFormat.distance(nm, units: units, locale: locale)
     }
 
-    /// "Level", "+1,250 fpm" (rounded to 50) or, for metric users, "−6.4 m/s".
+    /// "Level", "+1,200 fpm", "−800 fpm" or, for metric users, "−6.4 m/s". See `MeasureFormat.verticalSpeed`.
     static func verticalRate(_ fpm: Double, units: UnitSystem, locale: Locale = .autoupdatingCurrent) -> String {
-        guard abs(fpm) >= 100 else { return "Level" }
-        if units == .metric {
-            let ms = fpm * 0.00508
-            return "\(ms.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always()).locale(locale))) m/s"
-        }
-        let rounded = Int((fpm / 50).rounded()) * 50
-        return "\(rounded.formatted(.number.sign(strategy: .always()).locale(locale))) fpm"
+        MeasureFormat.verticalSpeed(fpm, units: units, locale: locale)
     }
 
     /// Three-digit heading with its compass point: "095° E".
@@ -356,20 +345,117 @@ enum DetailFormat {
         return parts.joined(separator: " · ")
     }
 
-    /// Arrival state shown on the route card.
+    /// Arrival state shown on the route card (the older, heading-blind form; prefer `ArrivalState`).
     enum Arrival: Equatable {
         case landed
         case landing
-        /// Time to go at the current ground speed (an estimate, labelled as such).
+        /// Time to go, including the terminal-area allowance (an estimate, labelled as such).
         case estimate(TimeInterval)
     }
 
-    /// Arrival state from the live position, or nil when there's nothing honest to say
-    /// (on the ground away from the destination, or too slow for an estimate).
+    /// `arrivalState` without heading or runway information: nil wherever that would say
+    /// "being sequenced" (nothing honest to say), and en-route estimates include the
+    /// terminal-area allowance.
     static func arrival(remainingNM: Double, speedKT: Double, altitudeFt: Int, verticalRate: Double, onGround: Bool) -> Arrival? {
+        switch arrivalState(remainingNM: remainingNM, speedKT: speedKT, altitudeFt: altitudeFt,
+                            verticalRate: verticalRate, onGround: onGround) {
+        case .landed?: .landed
+        case .landing?: .landing
+        case .estimate(let t)?, .final(let t)?: .estimate(t)
+        case .sequencing?, nil: nil
+        }
+    }
+
+    // MARK: Arrival estimate
+
+    /// Within this distance of the destination and below `terminalCeilingFt`, an aircraft is in
+    /// the terminal area: vectors and sequencing make any straight-line time wrong.
+    static let terminalRadiusNM = 40.0
+    static let terminalCeilingFt = 18_000
+    /// A track further than this off the bearing to the destination isn't flying at it.
+    static let offCourseDegrees = 60.0
+    /// Added to en-route estimates for the descent, vectors and approach (slower than the
+    /// cruise ground speed the estimate divides by).
+    static let terminalAllowance: TimeInterval = 8 * 60
+    /// How much the distance must grow across the recent trail to count as moving away.
+    static let growingThresholdNM = 0.5
+
+    /// What the route card can honestly say about the arrival.
+    enum ArrivalState: Equatable {
+        case landed
+        case landing
+        /// In the terminal area, off course or moving away: no honest time ("Arriving · being sequenced").
+        case sequencing
+        /// On a final approach the runway phase confirms: time to the threshold.
+        case final(TimeInterval)
+        /// En route: time to go at the current ground speed plus `terminalAllowance`.
+        case estimate(TimeInterval)
+    }
+
+    /// Arrival state from the live position, or nil when there's nothing to say (on the ground
+    /// away from the destination, or too slow for an estimate).
+    /// - Parameters:
+    ///   - track: the aircraft's track over the ground, degrees true.
+    ///   - bearingToDestination: initial bearing from the aircraft to the destination.
+    ///   - distanceGrowing: the distance to the destination grew across the recent trail.
+    ///   - finalApproachETA: time to the threshold when `ApproachAnalyzer` puts the aircraft on final.
+    static func arrivalState(remainingNM: Double, speedKT: Double, altitudeFt: Int, verticalRate: Double, onGround: Bool,
+                             track: Double? = nil, bearingToDestination: Double? = nil, distanceGrowing: Bool = false,
+                             finalApproachETA: TimeInterval? = nil) -> ArrivalState? {
         if onGround { return remainingNM < 5 ? .landed : nil }
+        if let eta = finalApproachETA { return .final(eta) }
         if remainingNM < 10, altitudeFt < 3_000, verticalRate < -200 { return .landing }
-        return FlightMath.timeToGo(remainingNM: remainingNM, speedKT: speedKT).map(Arrival.estimate)
+        let inTerminalArea = remainingNM < terminalRadiusNM && altitudeFt < terminalCeilingFt
+        let offCourse = track.flatMap { t in bearingToDestination.map { FlightService.angleBetween(t, $0) > offCourseDegrees } } ?? false
+        if inTerminalArea || offCourse || distanceGrowing { return .sequencing }
+        return FlightMath.timeToGo(remainingNM: remainingNM, speedKT: speedKT).map { .estimate($0 + terminalAllowance) }
+    }
+
+    /// `arrivalState` for live flight `f` heading to `destination`: bearing, recent trend and
+    /// any confirmed final approach worked out here.
+    /// - Parameters:
+    ///   - remainingNM: distance still to fly (along the decoded route when there is one).
+    ///   - trail: recent live positions, oldest first (for whether the distance is growing).
+    static func arrivalState(for f: Flight, destination: Airport, remainingNM: Double, onGround: Bool,
+                             runwayPhase: RunwayPhase?, trail: [TimedPoint] = [], now: Date = Date()) -> ArrivalState? {
+        var finalETA: TimeInterval?
+        if case .finalApproach(let fa)? = runwayPhase, fa.airport.code == destination.code { finalETA = fa.eta }
+        return arrivalState(remainingNM: remainingNM, speedKT: f.speed, altitudeFt: f.altitude, verticalRate: f.verticalRate,
+                            onGround: onGround, track: f.track,
+                            bearingToDestination: FlightService.initialBearing(f.lat, f.lon, destination.lat, destination.lon),
+                            distanceGrowing: isDistanceGrowing(trail: trail, current: f.geoPoint, to: destination.geoPoint, now: now),
+                            finalApproachETA: finalETA)
+    }
+
+    /// Whether the distance to `destination` grew over the last two minutes of `trail`.
+    static func isDistanceGrowing(trail: [TimedPoint], current: GeoPoint, to destination: GeoPoint, now: Date = Date()) -> Bool {
+        guard let start = trail.first(where: { now.timeIntervalSince($0.time) <= 120 && $0.time != .distantPast }) else { return false }
+        let then = FlightService.gcDistance(start.point.lat, start.point.lon, destination.lat, destination.lon)
+        let nowNM = FlightService.gcDistance(current.lat, current.lon, destination.lat, destination.lon)
+        return nowNM - then > growingThresholdNM
+    }
+
+    /// One timing row on the route card.
+    struct ArrivalTiming: Equatable {
+        var label: String
+        var time: String
+        var detail: String?
+    }
+
+    /// The route card's arrival row: "Landed", "Landing now", "Arriving · being sequenced",
+    /// "≈ 21:42 · in 3 m on final", "≈ 22:10 · in about 48 m".
+    static func timing(_ state: ArrivalState, now: Date = Date(), locale: Locale = .autoupdatingCurrent,
+                       timeZone: TimeZone = .autoupdatingCurrent) -> ArrivalTiming {
+        var style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale)
+        style.timeZone = timeZone
+        func at(_ t: TimeInterval) -> String { "≈ " + now.addingTimeInterval(t).formatted(style) }
+        switch state {
+        case .landed: return ArrivalTiming(label: "Arrival", time: "Landed")
+        case .landing: return ArrivalTiming(label: "Arrival", time: "Landing now")
+        case .sequencing: return ArrivalTiming(label: "Arrival", time: "Arriving", detail: "Being sequenced for the approach")
+        case .final(let t): return ArrivalTiming(label: "Arrival", time: at(t), detail: "in \(FlightMath.durationText(t)) · on final")
+        case .estimate(let t): return ArrivalTiming(label: "Arrival (est.)", time: at(t), detail: "in about \(FlightMath.durationText(t))")
+        }
     }
 
     /// How much to draw for other aircraft at a map zoom level (visible latitude span in degrees):

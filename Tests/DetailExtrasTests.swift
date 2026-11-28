@@ -156,7 +156,7 @@ final class DetailExtrasTests: XCTestCase {
     func testVerticalRate() {
         XCTAssertEqual(DetailFormat.verticalRate(64, units: .imperial, locale: us), "Level")
         XCTAssertEqual(DetailFormat.verticalRate(1_216, units: .imperial, locale: us), "+1,200 fpm")
-        XCTAssertEqual(DetailFormat.verticalRate(-832, units: .imperial, locale: us), "-850 fpm")
+        XCTAssertEqual(DetailFormat.verticalRate(-832, units: .imperial, locale: us), "−800 fpm", "Unicode minus, 100 fpm steps")
         XCTAssertEqual(DetailFormat.verticalRate(1_000, units: .metric, locale: us), "+5.1 m/s")
     }
 
@@ -191,7 +191,9 @@ final class DetailExtrasTests: XCTestCase {
         XCTAssertNil(DetailFormat.arrival(remainingNM: 900, speedKT: 10, altitudeFt: 0, verticalRate: 0, onGround: true))
         XCTAssertEqual(DetailFormat.arrival(remainingNM: 4, speedKT: 150, altitudeFt: 1_200, verticalRate: -700, onGround: false), .landing)
         XCTAssertEqual(DetailFormat.arrival(remainingNM: 450, speedKT: 450, altitudeFt: 36_000, verticalRate: 0, onGround: false),
-                       .estimate(3_600))
+                       .estimate(3_600 + DetailFormat.terminalAllowance), "includes the terminal-area allowance")
+        // In the terminal area the heading-blind form says nothing rather than "in 2 m".
+        XCTAssertNil(DetailFormat.arrival(remainingNM: 11, speedKT: 280, altitudeFt: 6_000, verticalRate: -800, onGround: false))
         XCTAssertNil(DetailFormat.arrival(remainingNM: 450, speedKT: 20, altitudeFt: 36_000, verticalRate: 0, onGround: false))
     }
 

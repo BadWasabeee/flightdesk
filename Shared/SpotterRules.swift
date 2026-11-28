@@ -338,7 +338,9 @@ enum SpotterEngine {
             case .emergency:
                 label = squawk.flatMap { code in FlightSituation.squawk(code).map { "\($0.headline) · squawk \(code)" } }
             case .diversion:
-                label = f.pathSituation.flatMap { $0.newDestination == nil ? nil : $0.headline }
+                // `pathSituation` comes from `RouteResolver`, which only reports a diversion once it has
+                // persisted over several samples; neutral "landing elsewhere" notes never alert.
+                label = f.pathSituation.flatMap { $0.isAlertable && $0.newDestination != nil ? $0.alertTitle : nil }
             case .watchlist:
                 label = settings.watchlist.first { $0.matches(f) }.map { "Watchlist · \($0.value)" }
             case .interesting:
@@ -435,26 +437,43 @@ struct AlertLedger: Codable, Equatable {
 // MARK: - Text
 
 extension SpotterAlert {
-    /// The aircraft's best available name: plane-alert-db type, else the ICAO type code.
+    /// Within this distance an aircraft is "overhead" rather than given a distance and direction.
+    static let overheadNM = 1.0
+
+    /// The aircraft's best available name: the plane-alert-db type, else the model from the
+    /// aircraft lookup, else the ICAO type code.
     var aircraftName: String {
         if let t = entry?.type, !t.isEmpty { return t }
+        if let m = flight.aircraft?.model?.trimmingCharacters(in: .whitespaces), !m.isEmpty { return m }
         return flight.typeCode.isEmpty ? "Aircraft" : flight.typeCode
     }
 
-    /// e.g. "Boeing C-17A Globemaster III overhead".
-    var aircraftHeadline: String { "\(aircraftName) \(flight.distance <= 3 ? "overhead" : "nearby")" }
+    /// e.g. "Airbus A321neo · 5.5 nm NW", "Boeing C-17A Globemaster III · overhead".
+    func aircraftHeadline(display: DisplayOptions) -> String {
+        let f = flight
+        let whereabouts = f.distance <= Self.overheadNM
+            ? "overhead" : "\(MeasureFormat.distance(f.distance, units: display.units)) \(f.direction)"
+        return "\(aircraftName) · \(whereabouts)"
+    }
 
     /// Emergencies and diversions lead with what's happening rather than the aircraft.
     private var leadsWithLabel: Bool { rule == .emergency || rule == .diversion }
 
     /// What the notification leads with: the aircraft, except for emergencies and diversions.
-    /// e.g. "Boeing C-17A Globemaster III overhead", "Emergency · squawk 7700", "Diverting to Milwaukee (MKE)".
-    var title: String { leadsWithLabel ? label : aircraftHeadline }
+    /// e.g. "Airbus A321neo · 5.5 nm NW", "Emergency · squawk 7700",
+    /// "Diverting to Chicago (ORD) instead of Newark".
+    func title(display: DisplayOptions) -> String { leadsWithLabel ? label : aircraftHeadline(display: display) }
 
     /// Why it alerted, e.g. "Military", "Watchlist · B748"; for emergencies and diversions, the aircraft.
-    var subtitle: String { leadsWithLabel ? aircraftHeadline : label }
+    func subtitle(display: DisplayOptions) -> String { leadsWithLabel ? aircraftHeadline(display: display) : label }
 
-    /// e.g. "RCH123 · 07-7183 · US Air Force\n24,000 ft ▲ · 4.2 nm NE".
+    /// `title(display:)` in the user's saved units.
+    var title: String { title(display: AppSettings.load().display) }
+
+    /// `subtitle(display:)` in the user's saved units.
+    var subtitle: String { subtitle(display: AppSettings.load().display) }
+
+    /// e.g. "RCH123 · 07-7183 · US Air Force\n24,000 ft ▲" (the distance is in the headline).
     func body(display: DisplayOptions) -> String {
         var d = display
         d.style = .standard
@@ -465,7 +484,7 @@ extension SpotterAlert {
         if !reg.isEmpty, reg != f.displayNumber { who.append(reg) }
         if !op.isEmpty { who.append(op) }
         let climb = f.climbSymbol.isEmpty ? "" : " \(f.climbSymbol)"
-        return who.joined(separator: " · ") + "\n" + "\(d.altitude(f.altitude))\(climb) · \(d.distance(f.distance)) \(f.direction)"
+        return who.joined(separator: " · ") + "\n" + "\(d.altitude(f.altitude))\(climb)"
     }
 }
 
@@ -481,7 +500,8 @@ enum MenuBarReadout {
         d.style = .standard
         let k = known.first { $0.id == f.id }
         let number = k?.displayNumber ?? f.displayNumber
-        let situation = (FlightSituation.squawk(f.squawk) ?? k?.pathSituation).map { " · \($0.tag)" } ?? ""
-        return "\(number) · \(d.distance(f.distance))\(situation)"
+        let path = k?.pathSituation.flatMap { $0.isAlertable ? $0 : nil }
+        let situation = (FlightSituation.squawk(f.squawk) ?? path).map { " · \($0.tag)" } ?? ""
+        return "\(number) · \(MeasureFormat.distance(f.distance, d))\(situation)"
     }
 }

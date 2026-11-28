@@ -37,11 +37,20 @@ final class FlightSituationTests: XCTestCase {
     }
 
     func testDiversionKeepsRouteEvenWhenItFailsPlausibility() {
-        // Heading away from Denver: the geometric check alone would drop the route.
+        // Heading away from Denver: the geometric check alone would drop the route. The recorded
+        // track confirms the departure, and the signal holds over three samples.
         let f = flight(lat: 42.6, lon: -89.6, track: 19, alt: 9_000, vr: -1_600)
         XCTAssertFalse(FlightService.isPlausible(ordDen, for: f))
-        let r = RouteResolver.resolve(scheduled: ordDen, flight: f, departedFrom: nil)
-        XCTAssertEqual(r.route, ordDen)
+        let tracker = SituationTracker()
+        let t0 = Date()
+        var r = RouteResolution()
+        for i in 0..<3 {
+            let sample = flight(lat: 42.6 + Double(i) * 0.02, lon: -89.6, track: 19, alt: 9_000, vr: -1_600)
+            r = RouteResolver.resolve(scheduled: ordDen, flight: sample, departedFrom: ord, tracker: tracker,
+                                      now: t0.addingTimeInterval(Double(i) * 10))
+            XCTAssertEqual(r.route, ordDen, "the route stays while the signal builds")
+        }
+        XCTAssertEqual(r.situation?.tag, "DIVERT MSN")
         var shown = f
         shown.route = r.route
         shown.pathSituation = r.situation
@@ -132,7 +141,7 @@ final class FlightSituationTests: XCTestCase {
         XCTAssertTrue(s.activeRules.contains(.diversion))
         let alerts = SpotterEngine.evaluate([f], settings: s, db: nil, squawk: \.squawk)
         XCTAssertEqual(alerts.map(\.rule), [.diversion])
-        XCTAssertEqual(alerts.first?.title, "Diverting to Madison (MSN)")
+        XCTAssertEqual(alerts.first?.title(display: DisplayOptions()), "Diverting to Madison (MSN) instead of Denver")
         s.diversions = false
         XCTAssertTrue(SpotterEngine.evaluate([f], settings: s, db: nil, squawk: \.squawk).isEmpty)
         // Deduplicated like other rules.
@@ -146,7 +155,7 @@ final class FlightSituationTests: XCTestCase {
         var f = flight(lat: 42.6, lon: -89.6, track: 19, alt: 9_000, vr: -1_600)
         f.pathSituation = .diverting(to: ord, scheduled: den)
         let raw = flight(lat: 42.6, lon: -89.6, track: 19, alt: 9_000, vr: -1_600)
-        XCTAssertEqual(MenuBarReadout.text(flights: [raw], known: [f], display: DisplayOptions()), "UAL1189 · 10.0 nm · DIVERT ORD")
+        XCTAssertEqual(MenuBarReadout.text(flights: [raw], known: [f], display: DisplayOptions()), "UAL1189 · 10 nm · DIVERT ORD")
     }
 
     // MARK: Holding

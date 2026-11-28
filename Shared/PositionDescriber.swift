@@ -37,6 +37,13 @@ enum PositionDescriber {
     static let flightLevelFromFt = 18_000
     /// How far away the nearest airport is still worth naming.
     static let nearbyAirportNM = 40.0
+    /// Below this altitude and within `destinationReferenceNM` of its destination, an arriving
+    /// aircraft is described relative to the destination rather than whichever airport is nearest
+    /// ("12 nm SE of ORD", not "6 nm NNE of MDW").
+    static let destinationReferenceCeilingFt = 10_000
+    static let destinationReferenceNM = 30.0
+    /// Over an airport this closely, that airport is still the clearer reference.
+    static let overAirportNM = 2.0
 
     /// - Parameters:
     ///   - phase: from `ApproachAnalyzer.phase(of:onGround:trail:qnhHPa:)`.
@@ -58,11 +65,25 @@ enum PositionDescriber {
             phaseIsCurrent: phase?.isCurrent ?? false)
     }
 
-    /// `describe` with the nearest airport looked up in the bundled table.
+    /// `describe` with the reference airport chosen by `referenceAirport`: the nearest one in the
+    /// bundled table, or the flight's destination (`Flight.destination`) when arriving low and close.
     static func describe(_ f: Flight, phase: RunwayPhase?, onGround: Bool = false, nextFix: NextFix? = nil,
                          options: DisplayOptions, now: Date = Date()) -> PositionDescription {
-        describe(f, phase: phase, nearest: AirportDB.nearest(to: f.geoPoint, within: nearbyAirportNM),
-                 onGround: onGround, nextFix: nextFix, options: options, now: now)
+        let nearest = AirportDB.nearest(to: f.geoPoint, within: nearbyAirportNM)
+        let reference = referenceAirport(for: f, nearest: nearest, destination: f.destination, onGround: onGround)
+        return describe(f, phase: phase, nearest: reference, onGround: onGround, nextFix: nextFix, options: options, now: now)
+    }
+
+    /// The airport to describe the position from: `destination` when the aircraft is airborne,
+    /// below `destinationReferenceCeilingFt` and within `destinationReferenceNM` of it (unless it's
+    /// right over `nearest`), else `nearest`.
+    static func referenceAirport(for f: Flight, nearest: Airport?, destination: Airport?, onGround: Bool = false) -> Airport? {
+        guard !onGround, let destination, f.altitude < destinationReferenceCeilingFt,
+              destination.code != nearest?.code else { return nearest }
+        let toDestination = FlightService.gcDistance(f.lat, f.lon, destination.lat, destination.lon)
+        guard toDestination <= destinationReferenceNM else { return nearest }
+        if let nearest, FlightService.gcDistance(f.lat, f.lon, nearest.lat, nearest.lon) < overAirportNM { return nearest }
+        return destination
     }
 
     // MARK: - Pieces
