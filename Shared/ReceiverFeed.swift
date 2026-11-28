@@ -99,8 +99,9 @@ extension Flight {
     /// Builds a flight from a receiver record, computing distance and bearing from `observer`.
     /// Nil without a position, with a position older than `maxPositionAge` seconds, or (unless
     /// `allowGround`) for ground traffic, matching what the aggregator feeds return.
+    /// `now` is the file's time (Unix seconds), for the position time.
     init?(receiver a: ReceiverAircraft, observer: GeoPoint, maxPositionAge: TimeInterval = ReceiverFeed.maxPositionAge,
-          allowGround: Bool = false) {
+          allowGround: Bool = false, now: TimeInterval? = nil) {
         guard let lat = a.lat, let lon = a.lon, abs(lat) <= 90, abs(lon) <= 180,
               (a.seen_pos ?? 0) <= maxPositionAge else { return nil }
         let alt: Int
@@ -111,7 +112,8 @@ extension Flight {
         }
         id = a.hex.lowercased()
         callsign = (a.flight ?? "").trimmingCharacters(in: .whitespaces)
-        reg = a.r ?? a.hex.uppercased()
+        // No registration: leave it empty rather than show the hex as one.
+        reg = a.r?.trimmingCharacters(in: .whitespaces) ?? ""
         typeCode = a.t ?? ""
         altitude = alt
         verticalRate = a.baro_rate ?? a.geom_rate ?? a.vert_rate ?? 0
@@ -123,6 +125,7 @@ extension Flight {
         bearing = FlightService.initialBearing(observer.lat, observer.lon, lat, lon)
         let code = a.squawk?.trimmingCharacters(in: .whitespaces) ?? ""
         squawk = code.isEmpty ? nil : code
+        if let now { positionTime = now - max(0, a.seen_pos ?? 0) }
     }
 }
 
@@ -296,7 +299,8 @@ enum ReceiverFeed {
     /// Aircraft within `radiusNM` of `observer`, nearest first.
     static func flights(in file: ReceiverAircraftFile, observer: GeoPoint, radiusNM: Int) -> [Flight] {
         file.aircraft
-            .compactMap { Flight(receiver: $0, observer: observer) }
+            .compactMap { Flight(receiver: $0, observer: observer,
+                                 now: ADSBResponse.seconds(file.now, received: Date()) ?? Date().timeIntervalSince1970) }
             .filter { $0.distance <= Double(radiusNM) }
             .sorted { $0.distance < $1.distance }
     }

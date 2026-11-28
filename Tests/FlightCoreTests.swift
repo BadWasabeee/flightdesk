@@ -60,7 +60,7 @@ final class FlightCoreTests: XCTestCase {
         XCTAssertEqual(p.lat, 40.1, accuracy: 0.002)
         XCTAssertEqual(p.lon, -88, accuracy: 0.001)
         XCTAssertEqual(p.distance, 6, accuracy: 0.05)
-        XCTAssertEqual(p.altitude, 38_000 + 1200)
+        XCTAssertEqual(p.altitude, 38_000 + 900, "the climb is extrapolated for 45 s at most")
         XCTAssertEqual(p.direction, "N")
     }
 

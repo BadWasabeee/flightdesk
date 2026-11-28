@@ -156,12 +156,22 @@ enum ApiBudget {
         update { $0.counts[service, default: 0] += 1 }
     }
 
+    /// Pauses `service` for every process (app and widget) for `seconds`, e.g. after a 429. A longer
+    /// pause already in place is kept.
+    static func pause(_ service: ApiService, for seconds: TimeInterval, now: Date = Date()) {
+        guard seconds > 0 else { return }
+        let until = now.addingTimeInterval(seconds)
+        update { s in s.pausedUntil[service] = max(s.pausedUntil[service] ?? .distantPast, until) }
+    }
+
     /// Counts a finished request and reads the service's rate-limit headers.
     static func record(_ response: HTTPURLResponse) {
         guard let url = response.url, let host = url.host else { return }
         // The plane-alert-db list also comes from GitHub, but isn't a logo.
         let service = url.pathExtension == "csv" ? .other : ApiService(host: host)
-        let pause = pauseInterval(service: service, status: response.statusCode, headers: response.allHeaderFields)
+        // The FlightDesk server has its own back-off (`FlightDeskServer`); it's never paused here.
+        let pause = service == .flightdeskServer ? nil
+            : pauseInterval(service: service, status: response.statusCode, headers: response.allHeaderFields)
         update { s in
             s.counts[service, default: 0] += 1
             if let pause { s.pausedUntil[service] = Date().addingTimeInterval(pause) }

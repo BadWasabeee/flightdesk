@@ -155,12 +155,20 @@ struct AppSettings: Codable, Equatable {
     var display = DisplayOptions()
     var radius: SearchRadius = .nm25
     var includeGA = true
-    var rotate = true
+    /// Cycle the featured flight through the five nearest. Off by default: the panel and every
+    /// widget feature the nearest flight, so they agree with each other.
+    var rotate = false
     var showPanel = false
     var keepOnTop = false
     var widgetRefreshSeconds = 30
 
     init() {}
+
+    /// `rotate` is stored under a new key: versions before 1.1 saved `"rotate": true` as the default
+    /// for everyone, which would otherwise keep rotation on now that nearest-first is the default.
+    private enum CodingKeys: String, CodingKey {
+        case display, radius, includeGA, rotate = "rotateFeatured", showPanel, keepOnTop, widgetRefreshSeconds
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -197,6 +205,16 @@ struct RouteInfo: Codable, Equatable {
     var airlineCode: String? = nil
     var from: Airport
     var to: Airport
+
+    /// `flightNo` when it's a well-formed IATA flight number ("UA2723", "B6488", "9E5012"):
+    /// a two-character airline designator (not two digits), 1–4 digits and an optional suffix.
+    var validFlightNo: String? { flightNo.flatMap(Self.validFlightNumber) }
+
+    static func validFlightNumber(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        guard s.range(of: #"^(?:[A-Z]{2}|[A-Z][0-9]|[0-9][A-Z])[0-9]{1,4}[A-Z]?$"#, options: .regularExpression) != nil else { return nil }
+        return s
+    }
 }
 
 struct AircraftInfo: Codable, Equatable {
@@ -224,6 +242,9 @@ struct Flight: Identifiable, Equatable, Codable {
     /// A diversion or return worked out with the route (see `RouteResolver`); squawk emergencies
     /// come from `squawk` (see `situation`). Absent in entries written by older versions.
     var pathSituation: FlightSituation? = nil
+    /// When the position was measured, in Unix seconds (the feeds' `now − seen_pos`, the server's
+    /// `positionTime`). Absent in entries written by older versions and from sources without it.
+    var positionTime: TimeInterval? = nil
 
     var airlineName: String { route?.airline ?? aircraft?.owner ?? "" }
     var airlineCode: String? { route?.airlineCode }
@@ -237,7 +258,33 @@ struct Flight: Identifiable, Equatable, Codable {
         guard flown + left > 1 else { return nil }
         return min(1, max(0, flown / (flown + left)))
     }
-    var displayNumber: String { route?.flightNo ?? (callsign.isEmpty ? reg : callsign) }
+    /// The one identifier every list surface shows (panel, widgets, menu bar, list rows, map labels,
+    /// detail header): the ATC callsign ("UAL2723"); for a bare numeric callsign ("3559") or none,
+    /// the registration; then whatever callsign there is; then the hex address.
+    var displayNumber: String {
+        if Self.isIdentifyingCallsign(callsign) { return callsign }
+        if let registration { return registration }
+        return callsign.isEmpty ? id.uppercased() : callsign
+    }
+    /// The IATA flight number ("UA2723") as secondary text beside `displayNumber` where there's room
+    /// (detail headers, the featured flight). Nil when unknown, malformed or the same as `displayNumber`.
+    var secondaryNumber: String? {
+        guard let n = route?.validFlightNo, n != displayNumber else { return nil }
+        return n
+    }
+    /// The registration, never the hex address standing in for one. Nil when unknown.
+    var registration: String? {
+        let r = reg.trimmingCharacters(in: .whitespaces)
+        guard !r.isEmpty, r.caseInsensitiveCompare(id) != .orderedSame,
+              r.caseInsensitiveCompare(id.replacingOccurrences(of: "~", with: "")) != .orderedSame else { return nil }
+        return r
+    }
+    /// A callsign that names the flight: has at least one letter (a bare "3559" is a squawk-like
+    /// stand-in some transponders send, not an identity).
+    static func isIdentifyingCallsign(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        return !t.isEmpty && t.contains(where: \.isLetter)
+    }
     var looksLikeAirline: Bool {
         let c = Array(callsign)
         return c.count >= 4 && c[0...2].allSatisfy(\.isLetter) && c[3].isNumber
@@ -248,8 +295,16 @@ struct Flight: Identifiable, Equatable, Codable {
         return dirs[Int((bearing.truncatingRemainder(dividingBy: 360) + 382.5) / 45) % 8]
     }
 
+    /// Climb and descent are only extrapolated this far: aircraft level off, and a straight-line
+    /// climb soon overshoots.
+    static let maxVerticalExtrapolation: TimeInterval = 45
+    /// No projected altitude goes above this.
+    static let maxProjectedAltitude = 45_000
+
     /// Dead-reckons the aircraft forward along its live track/speed/climb rate and
-    /// recomputes distance and bearing from the observer.
+    /// recomputes distance and bearing from the observer. The climb rate is applied for at most
+    /// `maxVerticalExtrapolation` seconds, and a projected altitude is rounded to 100 ft (the
+    /// projection isn't more precise than that).
     func projected(by seconds: Double, observerLat: Double, observerLon: Double) -> Flight {
         guard seconds > 0, let track, speed > 30 else { return self }
         var f = self
@@ -259,17 +314,44 @@ struct Flight: Identifiable, Equatable, Codable {
         let λ2 = λ1 + atan2(sin(θ) * sin(d) * cos(φ1), cos(d) - sin(φ1) * sin(φ2))
         f.lat = φ2 * 180 / .pi
         f.lon = λ2 * 180 / .pi
-        f.altitude = max(0, altitude + Int(verticalRate * seconds / 60))
+        let climb = verticalRate * min(seconds, Self.maxVerticalExtrapolation) / 60
+        if abs(climb) >= 1 {
+            let raw = min(Double(Self.maxProjectedAltitude), max(0, Double(altitude) + climb))
+            f.altitude = Int((raw / 100).rounded()) * 100
+        }
         f.distance = FlightService.gcDistance(observerLat, observerLon, f.lat, f.lon)
         f.bearing = FlightService.initialBearing(observerLat, observerLon, f.lat, f.lon)
         return f
     }
 
-    init?(adsb a: ADSBAircraft) {
+    /// When the position was measured, if the source said.
+    var positionDate: Date? { positionTime.map(Date.init(timeIntervalSince1970:)) }
+
+    /// How old the position is at `now`: from `positionTime`, else from `fallback` (when the list was
+    /// fetched). Nil when neither is known.
+    func positionAge(at now: Date = Date(), fallback: Date? = nil) -> TimeInterval? {
+        (positionDate ?? fallback).map { max(0, now.timeIntervalSince($0)) }
+    }
+
+    /// The aircraft where dead reckoning puts it at `date`, projected from when its position was
+    /// measured (`positionTime`, else `fallback`) and for at most `maxSeconds`.
+    func projected(to date: Date, fallback: Date?, maxSeconds: TimeInterval = Flight.maxProjection,
+                   observerLat: Double, observerLon: Double) -> Flight {
+        guard let age = positionAge(at: date, fallback: fallback) else { return self }
+        return projected(by: min(age, maxSeconds), observerLat: observerLat, observerLon: observerLon)
+    }
+
+    /// The longest a position is dead-reckoned before it's shown as stale instead (widgets, panel).
+    static let maxProjection: TimeInterval = 90
+
+    /// - Parameter now: the response's own time (Unix seconds), so the position time is
+    ///   `now − seen_pos`. Without it the flight has no `positionTime`.
+    init?(adsb a: ADSBAircraft, now: TimeInterval? = nil) {
         guard let lat = a.lat, let lon = a.lon, let dst = a.dst, case .feet(let alt)? = a.alt_baro else { return nil }
         id = a.hex
         callsign = (a.flight ?? "").trimmingCharacters(in: .whitespaces)
-        reg = a.r ?? a.hex.uppercased()
+        // No registration in the feed: leave it empty rather than show the hex as one.
+        reg = a.r?.trimmingCharacters(in: .whitespaces) ?? ""
         typeCode = a.t ?? ""
         altitude = alt
         verticalRate = a.baro_rate ?? a.geom_rate ?? 0
@@ -280,22 +362,66 @@ struct Flight: Identifiable, Equatable, Codable {
         distance = dst
         bearing = a.dir ?? 0
         squawk = a.squawk
+        if let now { positionTime = now - max(0, a.seen_pos ?? a.seen ?? 0) }
     }
 }
 
 /// Everything a panel or widget needs to draw one frame.
 struct PanelModel: Equatable {
+    /// The nearest flights shown (at most `FlightService.nearby`'s limit).
     var flights: [Flight] = []
     var featuredIndex = 0
     var status = ""
     var placeName = ""
     var radiusNM = 25
+    /// When the data was fetched from its source: a list served from the shared cache keeps the
+    /// cache's time, so an old list never looks new.
     var updated: Date?
     /// Runway phases of low flights (`ApproachAnalyzer.listPhase`), by flight ID.
     var runwayPhases: [String: RunwayPhase] = [:]
+    /// Every aircraft in range (after the GA filter), not just the `flights` shown. Nil: unknown,
+    /// use `flights.count`.
+    var total: Int? = nil
+    /// Every public feed is rate limited until this time (see `FeedError.resting`).
+    var restingUntil: Date? = nil
+    /// The moment this model is drawn for: a widget timeline entry's date. Nil means now.
+    var asOf: Date? = nil
 
     var featured: Flight? { flights.isEmpty ? nil : flights[min(featuredIndex, flights.count - 1)] }
     var others: [Flight] { flights.filter { $0.id != featured?.id } }
+
+    /// Aircraft in range, for the header and footer ("111 in 100 nm").
+    var count: Int { max(total ?? 0, flights.count) }
+
+    /// After this long without new data the board is marked stale ("Updated 3 min ago").
+    static let staleAfter: TimeInterval = Flight.maxProjection
+
+    /// How old the data is at `now` (default: `asOf`, else the current time). Nil before any data.
+    func dataAge(at now: Date? = nil) -> TimeInterval? {
+        updated.map { max(0, (now ?? asOf ?? Date()).timeIntervalSince($0)) }
+    }
+
+    /// The data is older than `staleAfter`, or the feeds are resting and this is the last list.
+    func isStale(at now: Date? = nil) -> Bool {
+        guard !flights.isEmpty else { return false }
+        if let r = restingUntil, r > (now ?? asOf ?? Date()) { return true }
+        return (dataAge(at: now) ?? 0) > Self.staleAfter
+    }
+
+    /// "Updated 3 min ago", or "Feeds resting until 18:40" while every feed is rate limited; nil
+    /// while the data is fresh.
+    func staleNote(at now: Date? = nil) -> String? {
+        guard isStale(at: now) else { return nil }
+        let at = now ?? asOf ?? Date()
+        if let r = restingUntil, r > at { return "Feeds resting until \(r.formatted(date: .omitted, time: .shortened))" }
+        return Self.updatedAgo(dataAge(at: now) ?? 0)
+    }
+
+    /// "Updated 1 min ago", "Updated 25 min ago", "Updated 2 h ago".
+    static func updatedAgo(_ age: TimeInterval) -> String {
+        let minutes = max(1, Int(age / 60))
+        return minutes < 120 ? "Updated \(minutes) min ago" : "Updated \(minutes / 60) h ago"
+    }
 }
 
 // MARK: - API wire formats
@@ -311,10 +437,26 @@ enum Altitude: Decodable {
 /// readsb-style response. adsb.lol names the list `ac`, adsb.fi names it `aircraft`.
 struct ADSBResponse: Decodable {
     let ac: [ADSBAircraft]?
-    private enum CodingKeys: String, CodingKey { case ac, aircraft }
+    /// The response time: Unix seconds (adsb.fi) or milliseconds (adsb.lol).
+    let now: Double?
+    private enum CodingKeys: String, CodingKey { case ac, aircraft, now }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ac = c.value(.ac, nil) ?? c.value(.aircraft, nil)
+        now = c.value(.now, nil)
+    }
+
+    /// `now` in Unix seconds, or nil when absent or implausible (in the future of `received`).
+    static func seconds(_ now: Double?, received: Date) -> TimeInterval? {
+        guard let now, now.isFinite, now > 0 else { return nil }
+        let s = now > 100_000_000_000 ? now / 1000 : now
+        return s > received.timeIntervalSince1970 + 30 ? nil : s
+    }
+
+    /// The aircraft with positions, each with its position time (from `now`, else `received`).
+    func flights(received: Date = Date()) -> [Flight] {
+        let base = Self.seconds(now, received: received) ?? received.timeIntervalSince1970
+        return (ac ?? []).compactMap { Flight(adsb: $0, now: base) }
     }
 }
 struct ADSBAircraft: Decodable {
@@ -332,6 +474,9 @@ struct ADSBAircraft: Decodable {
     let baro_rate: Double?
     let geom_rate: Double?
     let squawk: String?
+    /// Seconds since the position (`seen_pos`) or any message (`seen`) was received.
+    var seen_pos: Double? = nil
+    var seen: Double? = nil
 }
 
 private struct DBRouteResponse: Decodable { let response: Inner
@@ -356,6 +501,43 @@ private struct DBAircraftResponse: Decodable { let response: Inner
 
 // MARK: - Live data service
 
+/// A nearby-aircraft list and what's needed to present it honestly.
+struct NearbyResult: Equatable {
+    /// The flights (for `nearbyResult`, the nearest `limit`, enriched).
+    var flights: [Flight]
+    /// Every aircraft in range after the GA filter, before the limit.
+    var total: Int
+    /// When the list was fetched from its source (a cached or fallback list keeps its own time).
+    var time: Date
+    /// Set when every public feed is rate limited and this is the last list seen (or nothing new).
+    var restingUntil: Date? = nil
+}
+
+/// Why the public feeds gave no data.
+enum FeedError: Error, Equatable, LocalizedError {
+    /// Every public feed is rate limited (paused in `ApiBudget`) until this time; none was asked.
+    case resting(until: Date)
+
+    var restingUntil: Date? {
+        if case .resting(let until) = self { return until }
+        return nil
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .resting(let until): "Feeds resting until \(until.formatted(date: .omitted, time: .shortened))"
+        }
+    }
+
+    /// The panel and widget status ("Title — Detail", see `PanelNotice`) for a failed fetch.
+    static func status(for error: Error) -> String {
+        if let until = (error as? FeedError)?.restingUntil {
+            return "Feeds resting until \(until.formatted(date: .omitted, time: .shortened)) — The flight data services asked FlightDesk to slow down"
+        }
+        return "Can’t reach flight data — Retrying in a couple of minutes"
+    }
+}
+
 enum FlightService {
     /// Every internet request (app and widget) goes through this session or one made by
     /// `Net.session`, so it carries the same User-Agent, timeouts and request accounting.
@@ -366,10 +548,18 @@ enum FlightService {
     /// route correction (see `verifiedRoute`), plus any diversion or return.
     static func nearby(lat: Double, lon: Double, radiusNM: Int, includeGA: Bool,
                        limit: Int = 12, enrich: Int = 10) async throws -> [Flight] {
-        var list = try await allNearby(lat: lat, lon: lon, radiusNM: radiusNM)
+        try await nearbyResult(lat: lat, lon: lon, radiusNM: radiusNM, includeGA: includeGA, limit: limit, enrich: enrich).flights
+    }
+
+    /// What `nearby` shows, plus how many aircraft are really in range, when the data is from and
+    /// whether the feeds are resting (see `NearbyResult`).
+    static func nearbyResult(lat: Double, lon: Double, radiusNM: Int, includeGA: Bool,
+                             limit: Int = 12, enrich: Int = 10) async throws -> NearbyResult {
+        let all = try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM)
+        let inRange = all.flights
             .filter { includeGA || $0.looksLikeAirline }
             .sorted { $0.distance < $1.distance }
-        list = Array(list.prefix(limit))
+        var list = Array(inRange.prefix(limit))
 
         await withTaskGroup(of: (Int, RouteResolution, AircraftInfo?).self) { group in
             for i in list.indices.prefix(enrich) {
@@ -388,14 +578,21 @@ enum FlightService {
         }
         await LookupCache.shared.save()
         await AirlineLogos.prefetch(Set(list.compactMap(\.logoKey)))
-        fdLog.info("Fetched \(list.count) flights within \(radiusNM) nm")
-        return list
+        fdLog.info("Fetched \(list.count) of \(inRange.count) flights within \(radiusNM) nm")
+        return NearbyResult(flights: list, total: inRange.count, time: all.time, restingUntil: all.restingUntil)
+    }
+
+    /// Every aircraft within the radius, nearest first (see `allNearbyResult`).
+    static func allNearby(lat: Double, lon: Double, radiusNM: Int) async throws -> [Flight] {
+        try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM).flights
     }
 
     /// Every aircraft within the radius, nearest first: from the user's own receiver when enabled,
     /// otherwise (or as fallback) the user's FlightDesk server, then the internet feeds. Shared
     /// between the app and the widget for a few seconds so they don't download the same thing twice.
-    static func allNearby(lat: Double, lon: Double, radiusNM: Int) async throws -> [Flight] {
+    /// When every source fails, the last list for the area (up to 10 minutes old) is returned with
+    /// its real time, and `restingUntil` set if the feeds are rate limited.
+    static func allNearbyResult(lat: Double, lon: Double, radiusNM: Int) async throws -> NearbyResult {
         let receiver = ReceiverSettings.current
         // Privacy: only a coarse position (2 decimals ≈ 1 km) ever leaves the Mac; the receiver gets none.
         // The source mode is part of the key so a source switch takes effect at once and
@@ -403,7 +600,7 @@ enum FlightService {
         let key = String(format: "%.2f,%.2f,%d", lat, lon, radiusNM) + receiver.cacheTag
         if let cached = NearbyCache.read(key: key, maxAge: 20) {
             if let source = cached.source { await FeedHealth.shared.served(source, at: cached.time) }
-            return cached.flights
+            return NearbyResult(flights: cached.flights, total: cached.flights.count, time: cached.time)
         }
         let list: [Flight]
         let source: DataSource
@@ -413,18 +610,21 @@ enum FlightService {
                 try await ReceiverFeed.nearby(lat: lat, lon: lon, radiusNM: radiusNM, settings: receiver)
             }, feeds: {
                 let (data, feed) = try await LiveFeed.fetchWithSource { $0.pointURL(lat: lat, lon: lon, radiusNM: radiusNM) }
-                let flights = (try JSONDecoder().decode(ADSBResponse.self, from: data).ac ?? [])
-                    .compactMap(Flight.init(adsb:))
+                let flights = try JSONDecoder().decode(ADSBResponse.self, from: data).flights()
                     .sorted { $0.distance < $1.distance }
                 return (flights, feed)
             })
         } catch {
-            // Every source failed: keep showing recent data rather than an empty board.
-            if let stale = NearbyCache.read(key: key, maxAge: 600) { return stale.flights }
+            // Every source failed: keep showing recent data, with its real time, rather than an empty board.
+            let resting = (error as? FeedError)?.restingUntil
+            if let stale = NearbyCache.read(key: key, maxAge: NearbyCache.fallbackAge) {
+                return NearbyResult(flights: stale.flights, total: stale.flights.count, time: stale.time, restingUntil: resting)
+            }
             throw error
         }
-        NearbyCache.write(list, key: key, source: source)
-        return list
+        let now = Date()
+        NearbyCache.write(list, key: key, source: source, now: now)
+        return NearbyResult(flights: list, total: list.count, time: now)
     }
 
     /// The order positions are asked for in: the user's receiver (`local`) as `ReceiverFeed.route`
@@ -497,6 +697,8 @@ enum FlightService {
     /// status) when it's in use, else from adsbdb directly.
     private static func adsbdb(server path: [String], direct url: URL) async -> (Data, Int)? {
         if let r = await FlightDeskServer.shared.get(path) { return (r.data, r.status) }
+        // adsbdb answered 429 recently (here or in the other process): don't ask it again yet.
+        guard ApiBudget.isAvailable(.adsbdb) else { return nil }
         guard let (data, resp) = try? await session.boundedData(from: url) else { return nil }
         return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
@@ -554,6 +756,10 @@ enum FlightService {
 actor LookupCache {
     static let shared = LookupCache()
 
+    /// A route lookup: the route (nil = none) and whether the answer is definitive (safe to cache).
+    typealias RouteFetch = @Sendable (String) async -> (RouteInfo?, Bool)
+    typealias AircraftFetch = @Sendable (String) async -> (AircraftInfo?, Bool)
+
     struct Entry<T: Codable>: Codable { var value: T?; var at: Date }
     struct Store: Codable {
         var routes: [String: Entry<RouteInfo>] = [:]
@@ -567,9 +773,45 @@ actor LookupCache {
     private var loadedStamp: Date?
     private var dirty = false
     private let url: URL
+    private let fetchRoute: RouteFetch
+    private let fetchAircraft: AircraftFetch
+    private let now: @Sendable () -> Date
 
-    init(url: URL = Shared.containerURL.appendingPathComponent("lookup-cache-v2.json")) {
+    /// Lookups in flight, by "r:<callsign>" / "a:<hex>": a second request for the same key joins
+    /// the first instead of asking adsbdb again (the panel, radar and pump often overlap).
+    private var routeTasks: [String: Task<RouteInfo?, Never>] = [:]
+    private var aircraftTasks: [String: Task<AircraftInfo?, Never>] = [:]
+    /// Back-off after answers that weren't definitive (adsbdb down, timing out, 5xx or 429):
+    /// no lookups until `backoffUntil`, doubling from `baseBackoff` up to `maxBackoff`.
+    private var failures = 0
+    private(set) var backoffUntil: Date?
+    static let baseBackoff: TimeInterval = 30
+    static let maxBackoff: TimeInterval = 1_800
+    /// Lookups that actually reached the fetcher (tests).
+    private(set) var fetchCount = 0
+
+    init(url: URL = Shared.containerURL.appendingPathComponent("lookup-cache-v2.json"),
+         fetchRoute: @escaping RouteFetch = { await FlightService.fetchRoute($0) },
+         fetchAircraft: @escaping AircraftFetch = { await FlightService.fetchAircraft($0) },
+         now: @escaping @Sendable () -> Date = { Date() }) {
         self.url = url
+        self.fetchRoute = fetchRoute
+        self.fetchAircraft = fetchAircraft
+        self.now = now
+    }
+
+    private var isBackingOff: Bool { backoffUntil.map { now() < $0 } ?? false }
+
+    private func noteAnswer(definitive: Bool) {
+        if definitive {
+            failures = 0
+            backoffUntil = nil
+        } else {
+            failures += 1
+            let wait = min(Self.maxBackoff, Self.baseBackoff * pow(2, Double(min(failures - 1, 10))))
+            backoffUntil = now().addingTimeInterval(wait)
+            fdLog.info("adsbdb lookups paused for \(Int(wait)) s")
+        }
     }
 
     private var fileStamp: Date? {
@@ -589,9 +831,18 @@ actor LookupCache {
     func route(_ callsign: String) async -> RouteInfo? {
         guard let callsign = AircraftID.callsign(callsign) else { return nil }
         load()
-        if let e = store?.routes[callsign], Date().timeIntervalSince(e.at) < 6 * 3600 { return e.value }
-        let (v, definitive) = await FlightService.fetchRoute(callsign)
-        if definitive { record(route: v, for: callsign) }
+        if let e = store?.routes[callsign], now().timeIntervalSince(e.at) < 6 * 3600 { return e.value }
+        if let running = routeTasks[callsign] { return await running.value }
+        guard !isBackingOff else { return nil }
+        let fetch = fetchRoute
+        fetchCount += 1
+        let task = Task { () -> (RouteInfo?, Bool) in await fetch(callsign) }
+        let joined = Task { await task.value.0 }
+        routeTasks[callsign] = joined
+        let (v, definitive) = await task.value
+        routeTasks[callsign] = nil
+        noteAnswer(definitive: definitive)
+        if definitive { record(route: v, for: callsign, at: now()) }
         return v
     }
 
@@ -633,9 +884,18 @@ actor LookupCache {
     func aircraft(_ hex: String) async -> AircraftInfo? {
         guard let hex = AircraftID.hex(hex, allowNonICAO: false) else { return nil }
         load()
-        if let e = store?.aircraft[hex], Date().timeIntervalSince(e.at) < 30 * 86400 { return e.value }
-        let (v, definitive) = await FlightService.fetchAircraft(hex)
-        if definitive { store?.aircraft[hex] = Entry(value: v, at: Date()); dirty = true }
+        if let e = store?.aircraft[hex], now().timeIntervalSince(e.at) < 30 * 86400 { return e.value }
+        if let running = aircraftTasks[hex] { return await running.value }
+        guard !isBackingOff else { return nil }
+        let fetch = fetchAircraft
+        fetchCount += 1
+        let task = Task { () -> (AircraftInfo?, Bool) in await fetch(hex) }
+        let joined = Task { await task.value.0 }
+        aircraftTasks[hex] = joined
+        let (v, definitive) = await task.value
+        aircraftTasks[hex] = nil
+        noteAnswer(definitive: definitive)
+        if definitive { store?.aircraft[hex] = Entry(value: v, at: now()); dirty = true }
         return v
     }
 
@@ -1178,29 +1438,49 @@ enum LiveFeed: String, CaseIterable, Codable, Sendable {
     }
 
     /// Like `fetch`, also returning the feed that answered.
-    static func fetchWithSource(_ url: (LiveFeed) -> URL?) async throws -> (data: Data, feed: LiveFeed) {
+    ///
+    /// Feeds paused in `ApiBudget` (rate limited, or at their daily reserve; shared with the other
+    /// process) are never asked. When every feed is paused this throws `FeedError.resting` without
+    /// a request. A 429 pauses that feed in `ApiBudget` at once, so the widget respects it too.
+    static func fetchWithSource(_ url: (LiveFeed) -> URL?,
+                                health: FeedHealth = .shared,
+                                pausedUntil: (ApiService) -> Date? = { ApiBudget.pausedUntil($0) },
+                                pause: (ApiService, TimeInterval) -> Void = { ApiBudget.pause($0, for: $1) },
+                                load: (URL) async throws -> (Data, URLResponse) = { try await FlightService.session.boundedData(from: $0) })
+        async throws -> (data: Data, feed: LiveFeed) {
         var lastError: Error = URLError(.cannotFindHost)
-        let order = await FeedHealth.shared.order()
-        // Feeds close to their daily allowance go last, so they're only used if the others fail.
-        let available = order.filter { ApiBudget.isAvailable($0.service) }
-        for feed in available + order.filter({ !available.contains($0) }) {
+        let order = await health.order()
+        let usable = order.filter { pausedUntil($0.service) == nil }
+        if usable.isEmpty, let until = order.compactMap({ pausedUntil($0.service) }).min() {
+            throw FeedError.resting(until: until)
+        }
+        for feed in usable {
             guard let u = url(feed) else { continue }
             do {
-                let (data, resp) = try await FlightService.session.boundedData(from: u)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let (data, resp) = try await load(u)
+                let http = resp as? HTTPURLResponse
+                let code = http?.statusCode ?? 0
                 if code == 200 {
-                    await FeedHealth.shared.succeeded(feed)
-                    await FeedHealth.shared.served(.feed(feed))
+                    await health.succeeded(feed)
+                    await health.served(.feed(feed))
                     return (data, feed)
                 }
-                // 429 = rate limited: back off this feed for longer.
-                await FeedHealth.shared.failed(feed, for: code == 429 ? 1_800 : 120)
+                if code == 429 {
+                    // Rate limited: pause it for every process, for as long as it asks (default 30 min).
+                    let wait = ApiBudget.pauseInterval(service: feed.service, status: code, headers: http?.allHeaderFields ?? [:]) ?? 1_800
+                    pause(feed.service, wait)
+                }
+                await health.failed(feed, for: 120)
                 lastError = URLError(.badServerResponse)
                 fdLog.info("\(feed.rawValue, privacy: .public) answered \(code); trying the next feed")
             } catch {
-                await FeedHealth.shared.failed(feed, for: 120)
+                await health.failed(feed, for: 120)
                 lastError = error
             }
+        }
+        // Every feed asked was rate limited just now.
+        if let until = order.compactMap({ pausedUntil($0.service) }).min(), order.allSatisfy({ pausedUntil($0.service) != nil }) {
+            throw FeedError.resting(until: until)
         }
         throw lastError
     }
@@ -1245,10 +1525,37 @@ enum NearbyCache {
     }
     /// Areas kept (the app's own plus widgets with their own location or radius).
     static let maxEntries = 6
+    /// The oldest list shown when every source fails (marked stale).
+    static let fallbackAge: TimeInterval = 600
     static var defaultURL: URL { Shared.containerURL.appendingPathComponent("nearby-cache-v2.json") }
 
-    private static func entries(at url: URL) -> [Entry] {
-        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+    /// The last decoded file, reused while its modification date and size are unchanged, so the
+    /// many reads per refresh don't decode the whole file each time.
+    private struct Memo {
+        var url: URL
+        var stamp: Date
+        var size: Int
+        var entries: [Entry]
+    }
+    private static var memo: Memo?
+    private static let lock = NSLock()
+    /// Times the file was decoded (tests).
+    private(set) static var decodeCount = 0
+
+    private static func stamp(of url: URL) -> (Date, Int)? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let date = a[.modificationDate] as? Date else { return nil }
+        return (date, (a[.size] as? NSNumber)?.intValue ?? 0)
+    }
+
+    static func entries(at url: URL) -> [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        guard let (date, size) = stamp(of: url) else { memo = nil; return [] }
+        if let m = memo, m.url == url, m.stamp == date, m.size == size { return m.entries }
+        decodeCount += 1
+        let list = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+        memo = Memo(url: url, stamp: date, size: size, entries: list)
+        return list
     }
 
     /// The most recent entry whatever its key (any position or radius), if it's recent enough.
@@ -1272,5 +1579,8 @@ enum NearbyCache {
             list = Array(list.sorted { $0.time > $1.time }.prefix(maxEntries))
             return try? JSONEncoder().encode(list)
         }
+        // The next read decodes the file once more (the other process may have written since).
+        lock.lock(); defer { lock.unlock() }
+        if memo?.url == url { memo = nil }
     }
 }

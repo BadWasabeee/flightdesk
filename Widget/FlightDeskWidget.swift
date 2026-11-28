@@ -194,37 +194,44 @@ struct Provider: AppIntentTimelineProvider {
         WidgetDemand.record(WidgetArea(lat: loc.lat, lon: loc.lon, radiusNM: radius.nm, includeGA: settings.includeGA))
 
         do {
-            model.flights = try await FlightService.nearby(lat: loc.lat, lon: loc.lon,
-                                                           radiusNM: radius.nm, includeGA: settings.includeGA)
-            model.updated = now
+            let result = try await FlightService.nearbyResult(lat: loc.lat, lon: loc.lon,
+                                                              radiusNM: radius.nm, includeGA: settings.includeGA)
+            model.flights = result.flights
+            model.total = result.total
+            model.restingUntil = result.restingUntil
+            // The data's own time (a cached or fallback list keeps it), so old data is never drawn as new.
+            model.updated = result.time
             if model.flights.isEmpty { model.status = "Quiet skies — Nothing within \(opts.radius(radius.nm)) right now" }
         } catch {
             fdLog.error("Widget fetch failed: \(error.localizedDescription)")
-            model.status = "Can’t reach flight data — Retrying in a couple of minutes"
-            return Timeline(entries: [FlightEntry(date: now, model: model, options: opts)], policy: .after(now + 120))
+            model.status = FeedError.status(for: error)
+            let retry = (error as? FeedError)?.restingUntil.map { max(now + 60, $0) } ?? now + 120
+            return Timeline(entries: [FlightEntry(date: now, model: model, options: opts)], policy: .after(retry))
         }
 
-        // A frame every 15 s for 5 minutes: aircraft are dead-reckoned forward from their live
-        // position so distance/direction/altitude keep moving between fetches, and the featured
-        // flight rotates every 30 s. A fresh fetch replaces this whenever WidgetKit reloads.
-        let rotateCount = settings.rotate ? min(5, model.flights.count) : 1
-        let step = 15.0, frames = 20
+        // Aircraft are dead-reckoned from when their positions were measured, every 15 s but for at
+        // most `Flight.maxProjection`; after that the board is dimmed with "Updated N min ago" (see
+        // `BoardTimeline`). Flights that land or leave the radius drop off. The nearest flight is
+        // featured unless rotation is on (every 30 s through the five nearest, while moving).
+        // A fresh fetch replaces this whenever WidgetKit reloads.
         var entries: [FlightEntry] = []
         // Runway phase of the featured flight only, per frame (it moves along final); the runway
         // table is only read when a featured flight is low enough (see `listPhase`).
         var phases: [String: RunwayPhase] = [:]
-        for i in 0..<frames {
-            let t = Double(i) * step
-            var m = model
-            m.flights = model.flights.map { $0.projected(by: t, observerLat: loc.lat, observerLon: loc.lon) }
+        for (i, date) in BoardTimeline.frameDates(now: now, dataTime: model.updated).enumerated() {
+            var m = BoardTimeline.frame(model, at: date, observerLat: loc.lat, observerLon: loc.lon)
+            let rotateCount = settings.rotate && !m.isStale() ? min(5, m.flights.count) : 1
             m.featuredIndex = rotateCount > 1 ? (i / 2) % rotateCount : 0
+            if m.flights.isEmpty && m.status.isEmpty {
+                m.status = "Quiet skies — Nothing within \(opts.radius(radius.nm)) right now"
+            }
             if let f = m.featured {
                 phases[f.id] = RunwayPhase.listed(ApproachAnalyzer.listPhase(of: f), previous: phases[f.id], flight: f)
                 m.runwayPhases = phases[f.id].map { [f.id: $0] } ?? [:]
             }
-            entries.append(FlightEntry(date: now.addingTimeInterval(t), model: m, options: opts))
+            entries.append(FlightEntry(date: date, model: m, options: opts))
         }
-        return Timeline(entries: entries, policy: .after(now + Double(frames) * step))
+        return Timeline(entries: entries, policy: .after(BoardTimeline.reloadDate(now: now, dataTime: model.updated)))
     }
 }
 

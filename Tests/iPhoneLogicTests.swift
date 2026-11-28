@@ -121,7 +121,7 @@ final class IPhoneLogicTests: XCTestCase {
         f.route = RouteInfo(airline: "Delta Air Lines", flightNo: "DL1342", airlineCode: "DL", from: mke, to: ord)
         XCTAssertEqual(NearestFlightText.route(f), "MKE → ORD")
         XCTAssertEqual(NearestFlightText.detail(f), "MKE → ORD")
-        XCTAssertEqual(NearestFlightText.inline(f, units: .imperial), "DL1342 MKE→ORD 4.2 nm")
+        XCTAssertEqual(NearestFlightText.inline(f, units: .imperial), "DAL1342 MKE→ORD 4.2 nm", "the callsign everywhere")
         XCTAssertEqual(NearestFlightText.position(f, units: .imperial), "4.2 nm NE · 12k ft")
     }
 }

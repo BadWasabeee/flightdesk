@@ -136,7 +136,7 @@ final class IntentsTests: XCTestCase {
     func testEntityMapping() {
         let e = FlightEntity(flight: united(), units: .metric, locale: us)
         XCTAssertEqual(e.id, "a1b2c3")
-        XCTAssertEqual(e.title, "UA1543")
+        XCTAssertEqual(e.title, "UAL1543", "the callsign, as on every other surface")
         XCTAssertEqual(e.callsign, "UAL1543")
         XCTAssertEqual(e.flightNumber, "UA1543")
         XCTAssertEqual(e.airline, "United Airlines")
