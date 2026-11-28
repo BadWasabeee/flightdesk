@@ -69,6 +69,8 @@ final class RadarModel: ObservableObject {
     var mapRegion: MKCoordinateRegion?
     /// Location and radius the map was last framed for.
     var framedKey: String?
+    /// The location the map was last framed for (to follow a moving device without reframing).
+    var framedObserver: GeoPoint?
 
     let store: LiveStore
     /// The latest fetch, before merging and projection.
@@ -106,9 +108,15 @@ final class RadarModel: ObservableObject {
         store.$settings.map { "\($0.radius.nm)|\($0.includeGA)" }.removeDuplicates().dropFirst()
             .sink { [weak self] _ in Task { await self?.refreshIfActive() } }
             .store(in: &subscriptions)
-        store.$placeName.removeDuplicates().dropFirst()
+        store.$locationRevision.dropFirst()
             .sink { [weak self] _ in
                 guard let self else { return }
+                // Following the device: keep the list and selection until the new fetch replaces them.
+                if self.store.lastMoveFollowed {
+                    self.publish()
+                    Task { await self.refreshIfActive() }
+                    return
+                }
                 self.selection = nil
                 self.live = []
                 self.feed = .loading

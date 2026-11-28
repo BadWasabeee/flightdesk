@@ -60,7 +60,8 @@ enum SettingsMetrics {
 
 // MARK: - Location search (Settings › General and the welcome window)
 
-/// Search field plus "Use Current Location", with progress and errors shown inline.
+/// Search field plus "Use Current Location" (while pinned), with progress, errors and a way to
+/// turn location access back on shown inline.
 struct LocationSearch: View {
     @ObservedObject var store: LiveStore
     @State private var query = ""
@@ -81,27 +82,51 @@ struct LocationSearch: View {
                     #endif
                     .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || searching)
             }
-            HStack(spacing: 8) {
+            if showsUseCurrent {
                 Button("Use Current Location", systemImage: "location") { store.requestCurrentLocation() }
                     #if os(iOS)
                     .buttonStyle(.borderless)
                     #endif
-                Spacer(minLength: 0)
-                if locationDenied {
-                    #if os(macOS)
-                    Button("Open Privacy Settings…") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!)
-                    }
-                    #else
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                    #endif
-                }
             }
-            if !store.locationStatus.isEmpty { statusLine }
+            if showsDenied { deniedNotice }
+            if !store.locationStatus.isEmpty && !(showsDenied && store.locationStatus == LiveStore.deniedMessage) { statusLine }
         }
         .padding(.vertical, 2)
+    }
+
+    /// Pinned, or following but still without a place (e.g. permission not asked yet).
+    private var showsUseCurrent: Bool {
+        !store.followsDevice || (store.permission != .denied && store.placeName.isEmpty)
+    }
+
+    /// Following, but location access is off.
+    private var showsDenied: Bool { store.followsDevice && store.permission == .denied }
+
+    private var deniedNotice: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label {
+                #if os(macOS)
+                Text("Location access is off for FlightDesk, so it can’t follow this Mac. Turn it on in System Settings › Privacy & Security › Location Services, or search for a place.")
+                #else
+                Text("Location access is off for FlightDesk, so it can’t follow your iPhone. Turn it on in Settings, or search for a place.")
+                #endif
+            } icon: {
+                Image(systemName: "location.slash.fill").foregroundStyle(.orange)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            #if os(macOS)
+            Button("Open Location Settings…") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!)
+            }
+            #else
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+            .buttonStyle(.borderless)
+            #endif
+        }
     }
 
     private var busy: Bool { store.locationStatus.hasSuffix("…") }
@@ -122,11 +147,6 @@ struct LocationSearch: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var locationDenied: Bool {
-        let s = LocationAccess.manager.authorizationStatus
-        return s == .denied || s == .restricted
-    }
-
     private func search() {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty, !searching else { return }
@@ -138,24 +158,42 @@ struct LocationSearch: View {
     }
 }
 
-/// Reads location authorization for display only (LiveStore owns the manager that asks).
-@MainActor
-enum LocationAccess {
-    static let manager = CLLocationManager()
-}
-
-/// The current place with a location pin, or a "not set" hint.
+/// The location row: "Current location: Denver · following" with the location arrow, or
+/// "Pinned: Denver" with a pin, or a "not set" hint.
 struct CurrentPlace: View {
     @ObservedObject var store: LiveStore
 
     var body: some View {
-        if store.placeName.isEmpty {
-            Label("Not set", systemImage: "location.slash").foregroundStyle(.secondary)
-        } else {
-            Label(store.placeName, systemImage: "location.fill")
+        LabeledContent(store.followsDevice ? "Current location" : "Pinned") {
+            if store.placeName.isEmpty {
+                Label("Not set", systemImage: "location.slash").foregroundStyle(.secondary)
+            } else if store.followsDevice {
+                Label {
+                    Text("\(store.placeName) · following")
+                } icon: {
+                    Image(systemName: "location.fill").foregroundStyle(.blue)
+                }
                 .labelStyle(.titleAndIcon)
                 .foregroundStyle(.primary)
+                .accessibilityLabel("\(store.placeName), following your location")
+            } else {
+                Label(store.placeName, systemImage: "mappin")
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(.primary)
+            }
         }
+    }
+}
+
+/// Settings' explanation of the location mode.
+struct LocationModeFooter: View {
+    @ObservedObject var store: LiveStore
+
+    var body: some View {
+        Text(store.followsDevice
+             ? "Follows \(DeviceName.this) as you move. Search for a place to pin it instead."
+             : "Pinned to a place you chose. Use Current Location to follow \(DeviceName.this) instead.")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -171,9 +209,13 @@ struct GeneralSettings: View {
 
     var body: some View {
         Form {
-            Section("Location") {
-                LabeledContent("Current location") { CurrentPlace(store: store) }
+            Section {
+                CurrentPlace(store: store)
                 LocationSearch(store: store)
+            } header: {
+                Text("Location")
+            } footer: {
+                LocationModeFooter(store: store)
             }
 
             Section {

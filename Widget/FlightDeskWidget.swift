@@ -190,6 +190,8 @@ struct Provider: AppIntentTimelineProvider {
             return Timeline(entries: [FlightEntry(date: now, model: model, options: opts)], policy: .after(now + 900))
         }
         model.placeName = loc.name
+        // A place typed into Edit Widget is fixed; the app’s own location may follow the device.
+        model.placePinned = config.location?.trimmingCharacters(in: .whitespaces).isEmpty == false || Shared.followsDevice == false
         // Tell the app which area this widget shows, so it can reload widgets when it changes.
         WidgetDemand.record(WidgetArea(lat: loc.lat, lon: loc.lon, radiusNM: radius.nm, includeGA: settings.includeGA))
 

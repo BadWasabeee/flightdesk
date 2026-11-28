@@ -2,6 +2,9 @@ import Foundation
 import SwiftUI
 import CoreLocation
 import WidgetKit
+#if os(macOS)
+import AppKit
+#endif
 
 /// Owns the location (shared with the widget), the live panel data and the widget refresh pump.
 @MainActor
@@ -39,8 +42,7 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var widgetTimer: Timer?
 
     func start() {
-        locationManager.delegate = self
-        if Shared.location == nil { requestCurrentLocation() }
+        startLocation()
         Task { await refresh() }
         timers.append(Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -76,6 +78,7 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
                                                          radiusNM: settings.radius.nm, includeGA: settings.includeGA)
             let keepID = model.featured?.id
             var m = PanelModel(flights: flights, placeName: loc.name, radiusNM: settings.radius.nm, updated: Date())
+            m.placePinned = !locationMode.followsDevice
             m.featuredIndex = flights.firstIndex { $0.id == keepID } ?? 0
             m.runwayPhases = RunwayPhase.listPhases(for: flights, previous: model.runwayPhases, phase: ApproachAnalyzer.listPhase)
             m.status = flights.isEmpty ? "Quiet skies — nothing within \(settings.display.radius(settings.radius.nm))" : ""
@@ -199,107 +202,320 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     // MARK: Location
 
-    func setLocation(lat: Double, lon: Double, name: String) {
+    /// "Current Location" (follows the device) or a pinned place. Saved in the app group, where the
+    /// widgets read it for their header hint.
+    @Published private(set) var locationMode = LocationMode(followsDevice: true) {
+        didSet {
+            guard locationMode.followsDevice != oldValue.followsDevice else { return }
+            Shared.followsDevice = locationMode.followsDevice
+            model.placePinned = !locationMode.followsDevice
+        }
+    }
+    var followsDevice: Bool { locationMode.followsDevice }
+    /// Location permission, kept current for Settings.
+    @Published private(set) var permission: LocationPermission = .notDetermined
+    /// Bumped whenever the stored location moves (also when the name stays the same).
+    @Published private(set) var locationRevision = 0
+    /// True when the latest move came from following the device: the board, selection and map zoom
+    /// are kept (the map pans only if the user hasn't moved it), rather than reset as for a new place.
+    private(set) var lastMoveFollowed = false
+
+    /// True while the device is being watched for moves.
+    private var isTracking = false
+    #if os(macOS)
+    private var locationPoll: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    #endif
+    private var geocodeGate = RateGate.geocoding()
+    private var widgetLocationGate = RateGate.widgetReloads()
+    private var deferredWidgetReload: Task<Void, Never>?
+    private var deferredRename: Task<Void, Never>?
+    /// Bumped by every location change, so a slow geocode for an older fix (or a fix that arrived
+    /// before the user pinned a place) is dropped.
+    private var locationGeneration = 0
+
+    /// Reads the saved mode (a first run follows the device) and starts watching if it follows.
+    private func startLocation() {
+        permission = Self.permission(locationManager.authorizationStatus)
+        let legacy = UserDefaults.standard.object(forKey: "location.followsDevice") as? Bool
+        locationMode = LocationMode.initial(stored: Shared.followsDevice, legacyFollows: legacy,
+                                            hasLocation: Shared.location != nil, permission: permission)
+        Shared.followsDevice = locationMode.followsDevice
+        model.placePinned = !locationMode.followsDevice
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyKilometer
+        #if os(macOS)
+        // Asleep the Mac may have moved (a laptop taken to another city): look again on wake,
+        // once the network is back.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                                         object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, self.isTracking else { return }
+                self.locationManager.requestLocation()
+            }
+        }
+        #endif
+        updateTracking()
+    }
+
+    /// Full change of place (a manual pick or "Use Current Location"): a new board, reframed map
+    /// and widgets reloaded now. `followed` marks a quiet move while following the device instead.
+    func setLocation(lat: Double, lon: Double, name: String, followed: Bool = false) {
+        locationGeneration += 1
         Shared.setLocation(lat: lat, lon: lon, name: name)
         WidgetDemand.clear()
+        lastMoveFollowed = followed
         placeName = name
         locationStatus = ""
-        model = PanelModel()
+        if followed {
+            // Keep the flights on screen until the new fetch replaces them.
+            model.placeName = name
+        } else {
+            model = PanelModel()
+            model.placePinned = !locationMode.followsDevice
+        }
+        locationRevision += 1
         Task { await refresh() }
-        reloadWidgets()
+        if followed {
+            reloadWidgetsForLocation()
+        } else {
+            deferredWidgetReload?.cancel(); deferredWidgetReload = nil
+            widgetLocationGate.record(Date())
+            reloadWidgets()
+        }
     }
 
     func setManualLocation(_ text: String) async -> Bool {
         locationStatus = "Searching…"
+        geocodeGate.record(Date())
         guard let r = await FlightService.resolve(text) else {
             locationStatus = "Couldn’t find “\(text)”. Try a nearby city, an airport code or coordinates like 39.74, -104.99."
             return false
         }
-        #if os(iOS)
-        followsDevice = false
-        #endif
+        locationMode.pin()
+        updateTracking()
         setLocation(lat: r.lat, lon: r.lon, name: r.name)
         return true
     }
 
-    #if os(iOS)
-    /// The location follows the iPhone (refreshed whenever FlightDesk comes to the front) rather
-    /// than a place chosen in Settings.
-    @Published private(set) var followsDevice = UserDefaults.standard.bool(forKey: "location.followsDevice") {
-        didSet { UserDefaults.standard.set(followsDevice, forKey: "location.followsDevice") }
+    /// "Use Current Location": follow the device from now on, starting with a fresh fix.
+    func requestCurrentLocation() {
+        locationMode.follow()
+        locationStatus = permission == .denied ? Self.deniedMessage : Self.findingMessage
+        if isTracking { requestFreshFix() } else { updateTracking() }
     }
 
-    /// Updates a device-following location quietly (no status text) when access is already granted.
-    func refreshDeviceLocationIfFollowing() {
-        guard followsDevice else { return }
-        switch locationManager.authorizationStatus {
-        case .authorizedWhenInUse, .authorizedAlways:
-            wantsCurrentLocation = true
-            locationManager.requestLocation()
-        default: break
+    #if os(iOS)
+    /// FlightDesk came to the front: watch for moves while it's on screen.
+    func resumeFollowing() {
+        locationManager.stopMonitoringSignificantLocationChanges()
+        updateTracking()
+    }
+
+    /// FlightDesk left the screen: stop the GPS. With Always access (never asked for) the location
+    /// still follows big moves for the widgets.
+    func suspendFollowing() {
+        stopTracking()
+        if followsDevice, locationManager.authorizationStatus == .authorizedAlways,
+           CLLocationManager.significantLocationChangeMonitoringAvailable() {
+            locationManager.startMonitoringSignificantLocationChanges()
         }
     }
     #endif
 
-    /// True between asking for the current location and getting it (iOS reports authorization on
-    /// every launch, which mustn't overwrite a manually chosen place).
-    private var wantsCurrentLocation = false
+    /// Starts or stops watching the device to match the mode and permission. Pinned never watches,
+    /// so an authorization callback can't move a chosen place.
+    private func updateTracking() {
+        switch locationMode.tracking(for: permission) {
+        case .off:
+            stopTracking()
+            if locationStatus == Self.deniedMessage || locationStatus == Self.findingMessage { locationStatus = "" }
+        case .requestPermission:
+            stopTracking()
+            locationManager.requestWhenInUseAuthorization()
+        case .denied:
+            stopTracking()
+            if locationMode.awaitingRequestedFix || Shared.location == nil { locationStatus = Self.deniedMessage }
+        case .track:
+            startTracking()
+        }
+    }
 
-    func requestCurrentLocation() {
-        wantsCurrentLocation = true
+    private func startTracking() {
+        guard !isTracking else {
+            if locationMode.awaitingRequestedFix { requestFreshFix() }
+            return
+        }
         #if os(iOS)
-        followsDevice = true
+        guard !isPaused else { return }
+        // Cheap: cell/Wi-Fi accuracy, and only told about moves of a kilometre or more.
+        locationManager.distanceFilter = 1_000
+        locationManager.startUpdatingLocation()
+        #else
+        if CLLocationManager.significantLocationChangeMonitoringAvailable() {
+            locationManager.startMonitoringSignificantLocationChanges()
+        }
+        locationManager.requestLocation()
+        locationPoll = Timer.scheduledTimer(withTimeInterval: 12 * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isTracking else { return }
+                self.locationManager.requestLocation()
+            }
+        }
         #endif
-        locationStatus = "Finding your location…"
-        switch locationManager.authorizationStatus {
-        case .notDetermined: locationManager.requestWhenInUseAuthorization()
-        case .denied, .restricted:
-            locationStatus = Self.deniedMessage
-        default: locationManager.requestLocation()
+        isTracking = true
+    }
+
+    private func stopTracking() {
+        guard isTracking else { return }
+        isTracking = false
+        #if os(iOS)
+        locationManager.stopUpdatingLocation()
+        #else
+        locationManager.stopMonitoringSignificantLocationChanges()
+        locationPoll?.invalidate()
+        locationPoll = nil
+        #endif
+    }
+
+    /// A fix now, while already tracking.
+    private func requestFreshFix() {
+        #if os(iOS)
+        // Restarting delivers a fix straight away (requestLocation mustn't overlap updates).
+        locationManager.stopUpdatingLocation()
+        locationManager.startUpdatingLocation()
+        #else
+        locationManager.requestLocation()
+        #endif
+    }
+
+    private func handleFix(_ fix: GeoPoint, accuracy: Double, age: TimeInterval) {
+        let current = Shared.location
+        let decision = LocationMove.decide(fix: fix, accuracy: accuracy, age: age,
+                                           current: current.map { GeoPoint(lat: $0.lat, lon: $0.lon) },
+                                           currentNamed: current.map { LocationMove.isNamed($0.name) } ?? false,
+                                           mode: locationMode)
+        let requested = locationMode.awaitingRequestedFix
+        guard decision != .ignore else { return }
+        locationMode.requestFinished()
+        switch decision {
+        case .ignore: break
+        case .rename:
+            if locationStatus == Self.findingMessage { locationStatus = "" }
+            scheduleRename()
+        case .move where requested || current == nil:
+            // Asked for (or the first place ever): name it now and treat it as a new place.
+            geocodeGate.record(Date())
+            let generation = locationGeneration
+            Task {
+                let name = await FlightService.placeName(lat: fix.lat, lon: fix.lon)
+                guard self.followsDevice, generation == self.locationGeneration else { return }
+                self.setLocation(lat: fix.lat, lon: fix.lon, name: name)
+            }
+        case .move:
+            followMove(to: fix)
+        }
+    }
+
+    /// A quiet move while following: named now if the geocoder allows, else under the old name
+    /// until it does.
+    private func followMove(to fix: GeoPoint) {
+        let now = Date()
+        if geocodeGate.isOpen(now: now) {
+            geocodeGate.record(now)
+            locationGeneration += 1
+            let generation = locationGeneration
+            Task {
+                let name = await FlightService.placeName(lat: fix.lat, lon: fix.lon)
+                guard self.followsDevice, generation == self.locationGeneration else { return }
+                self.setLocation(lat: fix.lat, lon: fix.lon, name: name, followed: true)
+            }
+        } else {
+            let name = Shared.location?.name ?? ""
+            setLocation(lat: fix.lat, lon: fix.lon,
+                        name: name.isEmpty ? String(format: "%.2f, %.2f", fix.lat, fix.lon) : name, followed: true)
+            scheduleRename()
+        }
+    }
+
+    /// Re-names the stored location (same position) once the geocoder allows, without resetting anything.
+    private func scheduleRename() {
+        guard deferredRename == nil else { return }
+        let wait = geocodeGate.delay(now: Date())
+        deferredRename = Task {
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            defer { self.deferredRename = nil }
+            guard !Task.isCancelled, self.followsDevice, let loc = Shared.location else { return }
+            self.geocodeGate.record(Date())
+            let generation = self.locationGeneration
+            let name = await FlightService.placeName(lat: loc.lat, lon: loc.lon)
+            guard self.followsDevice, generation == self.locationGeneration, name != loc.name else { return }
+            Shared.setLocation(lat: loc.lat, lon: loc.lon, name: name)
+            self.placeName = name
+            self.model.placeName = name
+            self.reloadWidgetsForLocation()
+        }
+    }
+
+    /// Widgets follow the device too, but location alone reloads them at most every 15 minutes
+    /// (a later move is caught up when the wait ends).
+    private func reloadWidgetsForLocation() {
+        let wait = widgetLocationGate.delay(now: Date())
+        guard wait > 0 else {
+            widgetLocationGate.record(Date())
+            reloadWidgets()
+            return
+        }
+        guard deferredWidgetReload == nil else { return }
+        deferredWidgetReload = Task {
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
+            self.deferredWidgetReload = nil
+            self.widgetLocationGate.record(Date())
+            self.reloadWidgets()
+        }
+    }
+
+    private static func permission(_ status: CLAuthorizationStatus) -> LocationPermission {
+        switch status {
+        case .notDetermined: return .notDetermined
+        case .denied, .restricted: return .denied
+        default: return .granted
         }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
         Task { @MainActor in
-            switch manager.authorizationStatus {
-            #if os(macOS)
-            case .authorizedAlways, .authorized: manager.requestLocation()
-            #else
-            // Only ask for a fix after the user chose "current location" (a manual place stays put).
-            case .authorizedAlways, .authorizedWhenInUse:
-                if self.wantsCurrentLocation { manager.requestLocation() }
-            #endif
-            case .denied, .restricted: self.locationStatus = Self.deniedMessage
-            default: break
-            }
+            // CoreLocation calls this on every launch: `updateTracking` leaves a pinned place alone.
+            self.permission = Self.permission(status)
+            self.updateTracking()
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let c = locations.last?.coordinate else { return }
-        Task { @MainActor in
-            self.wantsCurrentLocation = false
-            #if os(iOS)
-            // A fresh fix a few hundred metres from the last one isn't worth resetting the board for.
-            // (Unless the last name is only coordinates: reverse geocoding failed then, so try again.)
-            if let old = Shared.location, old.name.contains(where: \.isLetter),
-               FlightService.gcDistance(old.lat, old.lon, c.latitude, c.longitude) < 0.3 {
-                self.locationStatus = ""
-                return
-            }
-            #endif
-            let name = await FlightService.placeName(lat: c.latitude, lon: c.longitude)
-            self.setLocation(lat: c.latitude, lon: c.longitude, name: name)
-        }
+        guard let l = locations.last else { return }
+        let fix = GeoPoint(lat: l.coordinate.latitude, lon: l.coordinate.longitude)
+        let accuracy = l.horizontalAccuracy
+        let age = -l.timestamp.timeIntervalSinceNow
+        Task { @MainActor in self.handleFix(fix, accuracy: accuracy, age: age) }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        Task { @MainActor in self.locationStatus = "Couldn’t get \(DeviceName.this)’s location. Search for a place instead." }
+        Task { @MainActor in
+            // Background lookups fail quietly (the next one may work); only a requested one says so.
+            guard self.locationMode.awaitingRequestedFix else { return }
+            self.locationMode.requestFinished()
+            if (error as? CLError)?.code == .denied { return }
+            self.locationStatus = "Couldn’t get \(DeviceName.this)’s location. Search for a place instead."
+        }
     }
 
+    private static let findingMessage = "Finding your location…"
     #if os(macOS)
-    private static let deniedMessage = "Location access is off for FlightDesk. Turn it on in System Settings, or search for a place."
+    static let deniedMessage = "Location access is off for FlightDesk. Turn it on in System Settings, or search for a place."
     #else
-    private static let deniedMessage = "Location access is off for FlightDesk. Turn it on in Settings, or search for a place."
+    static let deniedMessage = "Location access is off for FlightDesk. Turn it on in Settings, or search for a place."
     #endif
 }
