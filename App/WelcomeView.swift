@@ -25,7 +25,7 @@ struct WelcomeView: View {
                 WelcomeStep(symbol: "square.grid.2x2.fill", tint: .orange, title: "Add the widget",
                             detail: "Right-click an empty spot on the desktop, choose Edit Widgets…, then search for FlightDesk.")
                 WelcomeStep(symbol: "bell.badge.fill", tint: .red, title: "Get alerts",
-                            detail: "Emergency squawks, military aircraft and the tail numbers on your watchlist.") {
+                            detail: "Emergency squawks, diversions and the tail numbers on your watchlist. Military and other interesting aircraft are optional; turn them on in Alerts settings.") {
                     Button("Set Up Alerts…", action: onSetUpAlerts)
                 }
                 WelcomeStep(symbol: "menubar.rectangle", tint: .purple, title: "Always in the menu bar",

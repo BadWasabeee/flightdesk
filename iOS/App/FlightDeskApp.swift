@@ -8,25 +8,55 @@ struct FlightDeskApp: App {
     @StateObject private var store: LiveStore
     @StateObject private var radar: RadarModel
     @Environment(\.scenePhase) private var scenePhase
+    /// First run with no place yet: the welcome screen comes before the radar.
+    @State private var showsWelcome: Bool
 
     init() {
         let store = LiveStore()
         let radar = RadarModel(store: store)
         _store = StateObject(wrappedValue: store)
         _radar = StateObject(wrappedValue: radar)
+        var welcome = WelcomeScreen.isNeeded(hasLocation: Shared.location != nil)
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["FLIGHTDESK_UI_WELCOME"] == "1" { welcome = true }
+        #endif
+        _showsWelcome = State(initialValue: welcome)
         AppRouter.shared.attach(radar)
-        Self.connect(store: store, radar: radar)
+        // While the welcome shows, the store waits: starting it with no place set would ask for
+        // location access before the user chose how to set one.
+        Self.connect(store: store, radar: radar, start: !welcome)
     }
 
     var body: some Scene {
         WindowGroup {
-            RootView(store: store, radar: radar)
-                .onOpenURL { AppRouter.shared.open($0) }
-                #if DEBUG
-                .task { await DebugLaunch.run(store: store, radar: radar) }
-                #endif
+            Group {
+                if showsWelcome {
+                    WelcomeScreen { finishWelcome($0) }
+                        .transition(.opacity)
+                } else {
+                    RootView(store: store, radar: radar)
+                        #if DEBUG
+                        .task { await DebugLaunch.run(store: store, radar: radar) }
+                        #endif
+                }
+            }
+            .onOpenURL { AppRouter.shared.open($0) }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in apply(phase) }
+    }
+
+    /// Leaves the welcome for the radar: Use My Location asks for access now; Choose a Place opens
+    /// the place search in Settings. Until a place is set, the Radar tab shows "Set Your Location".
+    private func finishWelcome(_ choice: WelcomeScreen.Choice) {
+        UserDefaults.standard.set(true, forKey: WelcomeScreen.seenKey)
+        withAnimation(.easeInOut(duration: 0.25)) { showsWelcome = false }
+        store.start()
+        switch choice {
+        case .useMyLocation:
+            store.requestCurrentLocation()
+        case .choosePlace:
+            AppRouter.shared.showSettings(.general)
+        }
     }
 
     /// Live polling only while FlightDesk is on screen; widgets get a fresh timeline as it leaves.
@@ -50,7 +80,7 @@ struct FlightDeskApp: App {
     }
 
     /// The same wiring the Mac's AppDelegate does: alerts, the refresh cadence and the shared stores.
-    private static func connect(store: LiveStore, radar: RadarModel) {
+    private static func connect(store: LiveStore, radar: RadarModel, start: Bool) {
         let alerts = SpotterAlerts.shared
         alerts.start()
         store.wantsLive = { [weak store] in store.map { !$0.isPaused } ?? false }
@@ -62,7 +92,7 @@ struct FlightDeskApp: App {
         }
         let source = CadenceSource()
         radar.cadence = { source.interval() }
-        store.start()
+        if start { store.start() }
     }
 }
 

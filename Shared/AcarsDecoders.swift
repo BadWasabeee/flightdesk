@@ -20,6 +20,14 @@ struct AcarsContent: Equatable, Sendable {
     var fields: [AcarsMessage.Field] = []
     /// Readable text carried inside an encoded message (MIAM), shown in place of the raw text.
     var text: String?
+    /// A position the contents report, in a format specific to the message.
+    var position: GeoPoint?
+    /// The contents were only named ("CPDLC message (encoded)", "MIAM message (part)"): nothing
+    /// in them is readable, so the message stays with the raw ones.
+    var isOpaque = false
+
+    /// Something readable was decoded.
+    var isDecoded: Bool { !isOpaque && (summary != nil || !fields.isEmpty || text != nil) }
 }
 
 enum AcarsContentDecoder {
@@ -29,11 +37,13 @@ enum AcarsContentDecoder {
         switch label {
         case "H1":
             if let route { return self.route(route, core: core) }
+            // FANS-1/A relayed by the FMS ("- #M1B/BA USADCXA.DR1.N114DU92B4" after `core`).
+            if match(embedded622Pattern, core) != nil { return arinc622("/" + core, downlink: true, sent: sent) }
             return nil
         case "MA":
             return miam(core)
         case "AA", "BA", "A6", "B6":
-            return arinc622(core, downlink: label == "B6" || label == "BA")
+            return arinc622(core, downlink: label == "B6" || label == "BA", sent: sent)
         case "A9", "HX":
             return atis(core)
         case "B9":
@@ -48,8 +58,53 @@ enum AcarsContentDecoder {
             return clearanceStatus(core)
         default:
             if let kind = AcarsDecoder.oooiEvent(label) { return oooi(kind, core: core, sent: sent) }
+            if core.hasPrefix("FST01"), let c = fstPosition(core) { return c }
+            if label == "83", let c = csvPosition(core) { return c }
             return performanceData(core)
         }
+    }
+    private static let embedded622Pattern = regex(#"^[A-Z0-9]{7}\.(AT1|CR1|CC1|DR1|ADS|DIS)"#)
+
+    // MARK: Airline position reports
+
+    /// `FST01EGLLKIAHN428735W0873350400 144 434M 59C …` (label 15): origin and destination, then
+    /// the position in ten-thousandths of a degree and the altitude in hundreds of feet. The
+    /// groups after the first space vary and are left out. Layout as decoded by Airframes'
+    /// acars-decoder (`Label_15_FST`).
+    static func fstPosition(_ core: String) -> AcarsContent? {
+        guard let m = match(fstPattern, core), let lat = Double(m[4]), let lon = Double(m[6]), let alt = Int(m[7]) else { return nil }
+        let p = GeoPoint(lat: (m[3] == "S" ? -lat : lat) / 10_000, lon: (m[5] == "W" ? -lon : lon) / 10_000)
+        guard abs(p.lat) <= 90, abs(p.lon) <= 180, (0...600).contains(alt) else { return nil }
+        return AcarsContent(kind: "Position report", fields: [
+            .init(name: "Position", value: describe(p)),
+            .init(name: "Altitude", value: String(format: "FL%03d", alt)),
+            .init(name: "Route", value: "\(m[1]) → \(m[2])"),
+        ], position: p)
+    }
+    private static let fstPattern = regex(#"^FST01([A-Z]{4})([A-Z]{4})([NS])([0-9]{6})([EW])([0-9]{7})([0-9]{2,3})(?=\s|$)"#)
+
+    /// `EGLL,KIAH,272356, 42.22,-87.95,40000,257,-145.9, 14000` (label 83): origin, destination,
+    /// day and time (ddhhmm, UTC), latitude, longitude, altitude in feet, ground speed in knots
+    /// and heading; the last field is undocumented and left out. Layout as decoded by Airframes'
+    /// acars-decoder (`Label_83`, variant 1).
+    static func csvPosition(_ core: String) -> AcarsContent? {
+        let f = core.filter { !$0.isWhitespace }.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 9, f[0].count == 4, f[1].count == 4, (f[0] + f[1]).allSatisfy({ $0.isASCII && $0.isUppercase }),
+              f[2].count == 6, let ddhhmm = Int(f[2]), ddhhmm / 100 % 100 < 24, ddhhmm % 100 < 60,
+              let lat = Double(f[3]), let lon = Double(f[4]), abs(lat) <= 90, abs(lon) <= 180, lat != 0 || lon != 0,
+              let alt = Int(f[5]), (-1_500...60_000).contains(alt),
+              let speed = Int(f[6]), (0..<800).contains(speed),
+              let heading = Double(f[7]), (-360...360).contains(heading) else { return nil }
+        let p = GeoPoint(lat: lat, lon: lon)
+        let hdg = Int((heading < 0 ? heading + 360 : heading).rounded()) % 360
+        return AcarsContent(kind: "Position report", fields: [
+            .init(name: "Position", value: describe(p)),
+            .init(name: "Reported", value: String(format: "%02d:%02dZ", ddhhmm / 100 % 100, ddhhmm % 100)),
+            .init(name: "Altitude", value: "\(alt.formatted()) ft"),
+            .init(name: "Ground speed", value: "\(speed) kt"),
+            .init(name: "Heading", value: String(format: "%03d°", hdg)),
+            .init(name: "Route", value: "\(f[0]) → \(f[1])"),
+        ], position: p)
     }
 
     // MARK: FMS route messages
@@ -306,7 +361,7 @@ enum AcarsContentDecoder {
     /// `/BNECAYA.ADS.B-5966080713…`: ground address, message type, registration and a hex body
     /// ending in a CRC-16. CPDLC bodies are named only; ADS-C downlinks have their basic report
     /// (position, altitude, time) decoded when the CRC checks out.
-    static func arinc622(_ core: String, downlink: Bool) -> AcarsContent? {
+    static func arinc622(_ core: String, downlink: Bool, sent: Date) -> AcarsContent? {
         guard let m = match(arinc622Pattern, core) else { return nil }
         let imi = m[1]
         let body = Array(core.utf8.dropFirst(m[0].utf8.count))
@@ -321,13 +376,12 @@ enum AcarsContentDecoder {
         }
         guard imi == "ADS", downlink, let bytes = hexBytes(body), bytes.count > 2,
               CRC.arinc16(Array((imi + m[2]).utf8) + bytes) == 0x1D0F,
-              let report = ADSC.basicReport(Array(bytes.dropLast(2))) else { return AcarsContent(kind: kind) }
+              let report = ADSC.basicReport(Array(bytes.dropLast(2))) else { return AcarsContent(kind: kind, isOpaque: true) }
         return AcarsContent(kind: "ADS-C \(report.title)", fields: [
             .init(name: "Position", value: describe(report.position)),
             .init(name: "Altitude", value: "\(report.altitudeFt.formatted()) ft"),
-            .init(name: "Time", value: String(format: "%02d:%04.1f past the hour", Int(report.secondsPastHour) / 60,
-                                              report.secondsPastHour.truncatingRemainder(dividingBy: 60))),
-        ])
+            .init(name: "Time", value: utcSeconds(ADSC.time(secondsPastHour: report.secondsPastHour, near: sent))),
+        ], position: report.position)
     }
     private static let arinc622Pattern = regex(#"^(?:[A-Z0-9]{10})?/[A-Z0-9]{7}\.(AT1|CR1|CC1|DR1|ADS|DIS)(.{7})"#)
 
@@ -359,14 +413,15 @@ enum AcarsContentDecoder {
     static func miam(_ core: String) -> AcarsContent? {
         guard core.first == "T", let pdu = MIAM.pdu(String(core.dropFirst())) else {
             return AcarsContent(kind: "MIAM message (part)",
-                                summary: "Part of a compressed airline message; it can’t be decoded on its own.")
+                                summary: "Part of a compressed airline message; it can’t be decoded on its own.", isOpaque: true)
         }
         switch pdu {
-        case .ack: return AcarsContent(kind: "MIAM acknowledgement")
-        case .aloha: return AcarsContent(kind: "MIAM link setup")
+        case .ack: return AcarsContent(kind: "MIAM acknowledgement", isOpaque: true)
+        case .aloha: return AcarsContent(kind: "MIAM link setup", isOpaque: true)
         case .incomplete: return AcarsContent(kind: "MIAM message (incomplete)",
-                                              summary: "A compressed airline message that wasn’t received in full.")
-        case .binary(let label): return AcarsContent(kind: "Encoded airline data (binary)", fields: label.map { [.init(name: "Label", value: $0)] } ?? [])
+                                              summary: "A compressed airline message that wasn’t received in full.", isOpaque: true)
+        case .binary(let label): return AcarsContent(kind: "Encoded airline data (binary)", fields: label.map { [.init(name: "Label", value: $0)] } ?? [],
+                                                     isOpaque: true)
         case .text(let label, let text, let compressed):
             var fields = label.map { [AcarsMessage.Field(name: "Label", value: $0)] } ?? []
             fields += a350Report(text)
@@ -448,6 +503,15 @@ enum ADSC {
         let seconds = Double(bits.read(15)) * 0.125
         guard abs(lat) <= 90, abs(lon) <= 180, (-1_500...60_000).contains(alt), seconds < 3_600 else { return nil }
         return BasicReport(title: title, position: GeoPoint(lat: lat, lon: lon), altitudeFt: alt, secondsPastHour: seconds)
+    }
+
+    /// The moment `secondsPastHour` names: in the hour the message was sent, or the hour before
+    /// when that would be more than five minutes after sending (a report from 17:59:50 heard at 18:00:05).
+    static func time(secondsPastHour: Double, near sent: Date) -> Date {
+        let hourStart = (sent.timeIntervalSince1970 / 3_600).rounded(.down) * 3_600
+        var t = Date(timeIntervalSince1970: hourStart + secondsPastHour)
+        if t.timeIntervalSince(sent) > 300 { t.addTimeInterval(-3_600) }
+        return t
     }
 
     /// Reads big-endian bit fields.
