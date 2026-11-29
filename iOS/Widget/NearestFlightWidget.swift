@@ -59,19 +59,26 @@ struct NearestFlightProvider: AppIntentTimelineProvider {
         guard let loc else { return single("Set a location in FlightDesk", retry: 900) }
         WidgetDemand.record(WidgetArea(lat: loc.lat, lon: loc.lon, radiusNM: radius.nm, includeGA: includeGA))
 
-        let flights: [Flight]
+        let flights: [Flight], fetched: Date
         do {
-            flights = try await FlightService.nearby(lat: loc.lat, lon: loc.lon, radiusNM: radius.nm, includeGA: includeGA)
+            let result = try await FlightService.nearbyResult(lat: loc.lat, lon: loc.lon, radiusNM: radius.nm, includeGA: includeGA)
+            (flights, fetched) = (result.flights, result.time)
         } catch {
+            if let until = (error as? FeedError)?.restingUntil {
+                return single("Feeds resting", retry: max(60, until.timeIntervalSince(now)))
+            }
             return single("Can’t reach flight data", retry: 120)
         }
         guard !flights.isEmpty else { return single("Quiet skies", retry: 300) }
 
-        // A frame a minute for 10 minutes, each dead-reckoned from the fetch, so the nearest aircraft
-        // and its distance keep moving until WidgetKit next reloads.
+        // A frame a minute for 10 minutes. Positions are dead-reckoned from when they were measured
+        // for at most `Flight.maxProjection` (then they stay put); aircraft that land or leave the
+        // radius drop off.
         let entries = (0..<10).map { i -> NearestFlightEntry in
             let t = Double(i) * 60
-            let moved = flights.map { $0.projected(by: t, observerLat: loc.lat, observerLon: loc.lon) }
+            let moved = flights.map {
+                $0.projected(to: now + t, fallback: fetched, observerLat: loc.lat, observerLon: loc.lon)
+            }.filter { $0.altitude > 0 && $0.distance <= Double(radius.nm) }
             let state = NearestFlightState(flight: NearestFlightText.nearest(moved), units: units, status: "Quiet skies")
             return NearestFlightEntry(date: now + t, state: state)
         }

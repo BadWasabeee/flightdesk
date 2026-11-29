@@ -64,8 +64,9 @@ enum WidgetDemand {
 enum WidgetRefresh {
     /// Flights a widget lists (matches `FlightService.nearby`'s default limit).
     static let maxShown = 12
-    /// The widget timeline covers 5 minutes; reload at least this often while the app runs.
-    static let maxAge: TimeInterval = 300
+    /// Widgets dead-reckon for at most `Flight.maxProjection` and then dim as stale; while the app
+    /// runs, reload them before that happens.
+    static let maxAge: TimeInterval = Flight.maxProjection
     /// A dead-reckoned position this far from the live one is visibly wrong.
     static let positionToleranceNM = 0.5
     static let altitudeToleranceFt = 500

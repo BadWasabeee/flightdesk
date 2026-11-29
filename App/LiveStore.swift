@@ -19,6 +19,10 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
                 Task { await refresh() }
             }
             if settings.widgetRefreshSeconds != oldValue.widgetRefreshSeconds { scheduleWidgetPump() }
+            if settings.rotate != oldValue.rotate {
+                scheduleRotation()
+                if !settings.rotate { model.featuredIndex = 0 }
+            }
         }
     }
     @Published var model = PanelModel()
@@ -40,6 +44,7 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let locationManager = CLLocationManager()
     private var timers: [Timer] = []
     private var widgetTimer: Timer?
+    private var rotateTimer: Timer?
 
     func start() {
         startLocation()
@@ -50,9 +55,7 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
                 await self.refresh()
             }
         })
-        timers.append(Timer.scheduledTimer(withTimeInterval: 7, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.rotate() }
-        })
+        scheduleRotation()
         scheduleWidgetPump()
         // A recorded track corrected a route (detail view or radar selection): show it everywhere now.
         NotificationCenter.default.addObserver(forName: RouteCorrection.didChange, object: nil, queue: .main) { [weak self] _ in
@@ -74,23 +77,44 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             return
         }
         do {
-            let flights = try await FlightService.nearby(lat: loc.lat, lon: loc.lon,
-                                                         radiusNM: settings.radius.nm, includeGA: settings.includeGA)
+            let result = try await FlightService.nearbyResult(lat: loc.lat, lon: loc.lon,
+                                                              radiusNM: settings.radius.nm, includeGA: settings.includeGA)
+            let flights = result.flights
             let keepID = model.featured?.id
-            var m = PanelModel(flights: flights, placeName: loc.name, radiusNM: settings.radius.nm, updated: Date())
+            // A list served from the shared cache (or the fallback when every source failed) keeps
+            // its own time, so the panel can say how old it is.
+            var m = PanelModel(flights: flights, placeName: loc.name, radiusNM: settings.radius.nm, updated: result.time)
+            m.total = result.total
+            m.restingUntil = result.restingUntil
             m.placePinned = !locationMode.followsDevice
-            m.featuredIndex = flights.firstIndex { $0.id == keepID } ?? 0
+            // Nearest first; only a rotating panel keeps its place in the cycle.
+            m.featuredIndex = settings.rotate ? (flights.firstIndex { $0.id == keepID } ?? 0) : 0
             m.runwayPhases = RunwayPhase.listPhases(for: flights, previous: model.runwayPhases, phase: ApproachAnalyzer.listPhase)
             m.status = flights.isEmpty ? "Quiet skies — nothing within \(settings.display.radius(settings.radius.nm))" : ""
             model = m
             SpottingLogStore.shared.record(flights)
             onFlights?(flights)
         } catch {
-            model.status = "Can’t reach flight data — retrying"
+            model.status = FeedError.status(for: error)
+            model.restingUntil = (error as? FeedError)?.restingUntil
+            // Past the fallback age the old list is more misleading than useful: show the notice.
+            if (model.dataAge() ?? 0) > NearbyCache.fallbackAge { model.flights = []; model.total = nil }
+        }
+    }
+
+    /// The featured-flight rotation timer runs only while rotation is on (it then does nothing
+    /// unless the panel or preview is on screen).
+    private func scheduleRotation() {
+        rotateTimer?.invalidate()
+        rotateTimer = nil
+        guard settings.rotate else { return }
+        rotateTimer = Timer.scheduledTimer(withTimeInterval: 7, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.rotate() }
         }
     }
 
     private func rotate() {
+        guard settings.rotate, wantsLive() else { return }
         let n = min(5, model.flights.count)
         guard n > 1 else { return }
         withAnimation(.easeInOut(duration: 0.4)) { model.featuredIndex = (model.featuredIndex + 1) % n }

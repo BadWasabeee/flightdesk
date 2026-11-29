@@ -314,6 +314,7 @@ final class SpotterAlertTests: XCTestCase {
         var enriched = airline
         enriched.route = RouteInfo(flightNo: "DL1342", from: Airport(code: "A", city: "", lat: 0, lon: 0),
                                    to: Airport(code: "B", city: "", lat: 0, lon: 0))
-        XCTAssertEqual(MenuBarReadout.text(flights: [airline], known: [enriched], display: DisplayOptions()), "DL1342 · 4.0 nm")
+        // The callsign stays the identifier once the route (and IATA number) is known.
+        XCTAssertEqual(MenuBarReadout.text(flights: [airline], known: [enriched], display: DisplayOptions()), "DAL1342 · 4.0 nm")
     }
 }

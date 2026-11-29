@@ -194,6 +194,27 @@ enum BoardFormat {
         return String(format: "%03d°", Int(deg.rounded()) % 360)
     }
 
+    /// A list row's route column: the route when known, else who operates it ("Southwest", "UAL"),
+    /// else "GA" for general aviation, so the column isn't a wall of dashes. (The type is already
+    /// in the next column.)
+    static func routeColumn(_ f: Flight) -> String {
+        if f.route != nil { return route(f) }
+        if let op = shortOperator(f) { return op }
+        return f.looksLikeAirline ? "—" : "GA"
+    }
+
+    /// A short operator name for a narrow column: the airline's first word ("Southwest", "SkyWest";
+    /// two words when the first is generic, "Air Canada"), else the ICAO airline code. Nil for
+    /// flights with neither.
+    static func shortOperator(_ f: Flight) -> String? {
+        let words = f.airlineName.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
+        if let first = words.first {
+            let generic: Set<String> = ["air", "the", "aero", "aerolineas", "aerovias", "compagnie"]
+            return generic.contains(first.lowercased()) && words.count > 1 ? "\(first) \(words[1])" : first
+        }
+        return f.airlineICAO
+    }
+
     /// "SEA›JFK" for a list row; "ORD›MKE" while diverting to MKE, "RTN›ORD" while returning.
     static func route(_ f: Flight) -> String {
         guard let r = f.route else { return "—" }
@@ -219,7 +240,7 @@ enum BoardFormat {
         if let r = f.route {
             parts.append("from \(r.from.city.isEmpty ? r.from.code : r.from.city) to \(r.to.city.isEmpty ? r.to.code : r.to.city)")
         }
-        parts.append(f.aircraft?.model ?? f.typeCode)
+        parts.append(f.modelName)
         let climb = f.verticalRate > 300 ? ", climbing" : f.verticalRate < -300 ? ", descending" : ""
         parts.append("altitude \(o.altitude(f.altitude))\(climb)")
         parts.append("\(MeasureFormat.distance(f.distance, o)) \(f.direction)")
@@ -548,6 +569,29 @@ struct RefreshGlyph: View {
     }
 }
 
+/// The header's stale-data note: a clock and "Updated 3 min ago" in amber (bright on the LED
+/// board, the system orange in the Standard style), so old data never reads as live.
+struct StaleNote: View {
+    let text: String
+    let size: CGFloat
+    @Environment(\.displayOptions) private var o
+
+    static let ledAmber = Color(red: 1.0, green: 0.62, blue: 0.1)
+
+    var body: some View {
+        let c = o.isStandard ? Color.orange : Self.ledAmber
+        HStack(spacing: 3) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.system(size: size - 1, weight: .bold))
+                .foregroundStyle(c)
+            LEDText(text, size, tint: c)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+}
+
 // MARK: - Situation labels
 
 extension FlightSituation {
@@ -678,7 +722,7 @@ struct FeaturedView: View {
 
     private var m: PanelMetrics { PanelMetrics(layout: layout) }
     private var codeSize: CGFloat { hero ? m.heroCodeSize : m.codeSize }
-    private var model: String { f.aircraft?.model ?? (f.typeCode.isEmpty ? "Unknown type" : f.typeCode) }
+    private var model: String { f.modelName.isEmpty ? "Unknown type" : f.modelName }
 
     var body: some View {
         Group { if layout == .small { small } else { regular } }
@@ -689,8 +733,8 @@ struct FeaturedView: View {
     /// Shown under a route-less flight's callsign.
     private var subtitle: String {
         if f.looksLikeAirline { return "Route not verified" }
-        let headline = f.callsign.isEmpty ? f.reg : f.callsign
-        return f.reg != headline ? "Reg. \(f.reg)" : "General aviation"
+        if let reg = f.registration, reg != f.displayNumber { return "Reg. \(reg)" }
+        return "General aviation"
     }
 
     // Small: identity, route, and the two numbers a spotter wants (how high, where to look).
@@ -727,7 +771,7 @@ struct FeaturedView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    LEDText(f.callsign.isEmpty ? f.reg : f.callsign, codeSize, accent: true)
+                    LEDText(f.displayNumber, codeSize, accent: true)
                     LEDText(subtitle, m.citySize, dim: true, weight: .semibold)
                 }
             }
@@ -759,8 +803,11 @@ struct FeaturedView: View {
             Spacer(minLength: 6)
             if let s = f.situation {
                 SituationBadge(situation: s, style: .pill(m.identitySize - 2))
-            } else if let phase {
+            } else if let phase, phase.tag(o) != nil {
                 ApproachTag(phase: phase, size: m.identitySize - 2)
+            } else if layout != .medium, let iata = f.secondaryNumber {
+                // The IATA number beside the callsign where there's room.
+                LEDText(iata, m.identitySize, dim: true).fixedSize()
             }
             LEDText(f.displayNumber, m.identitySize).fixedSize()
         }
@@ -792,7 +839,7 @@ struct FeaturedView: View {
                     }
                 }
             } else {
-                LEDText(f.callsign.isEmpty ? f.reg : f.callsign, codeSize, accent: true)
+                LEDText(f.displayNumber, codeSize, accent: true)
                 if o.showCities { LEDText(subtitle, m.citySize, dim: true, weight: .semibold) }
             }
         }
@@ -842,7 +889,7 @@ struct FeaturedView: View {
         HStack(spacing: 8) {
             LEDText(model, layout == .extraLarge ? 13 : 12)
             Spacer(minLength: 6)
-            if !f.reg.isEmpty { LEDText(f.reg, layout == .extraLarge ? 12 : 11, dim: true).fixedSize() }
+            if let reg = f.registration { LEDText(reg, layout == .extraLarge ? 12 : 11, dim: true).fixedSize() }
         }
     }
 }
@@ -886,9 +933,9 @@ struct RowView: View {
                 LEDText(f.displayNumber, size)
             }
             .frame(width: c.number, alignment: .leading)
-            LEDText(BoardFormat.route(f), size, dim: f.pathSituation == nil, tint: f.pathSituation?.color(o))
+            LEDText(BoardFormat.routeColumn(f), size, dim: f.pathSituation == nil, tint: f.pathSituation?.color(o))
                 .frame(width: c.route, alignment: .leading)
-            LEDText(wide ? (f.aircraft?.model ?? f.typeCode) : f.typeCode, size, dim: true)
+            LEDText(wide ? f.modelName : f.typeCode, size, dim: true)
                 .frame(minWidth: c.type, maxWidth: .infinity, alignment: .leading)
             LEDText(f.climbSymbol + o.altitude(f.altitude), size, dim: true)
                 .frame(width: c.altitude, alignment: .trailing)
@@ -945,6 +992,7 @@ struct PanelNotice: Equatable {
         let l = s.lowercased()
         let symbol: String
         if l.contains("can't find") || l.contains("can’t find") { symbol = "mappin.slash" }
+        else if l.contains("resting") { symbol = "hourglass" }
         else if l.contains("location") { symbol = "location.slash" }
         else if l.contains("quiet") || l.contains("nothing within") { symbol = "cloud.sun" }
         else if l.contains("connection") || l.contains("reach") || l.contains("offline") { symbol = "wifi.exclamationmark" }
@@ -996,7 +1044,8 @@ struct PanelContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: m.sectionSpacing) {
             if o.showHeader || accessory != nil { header }
-            content
+            // Stale data stays readable but dimmed, so it's never mistaken for live.
+            content.opacity(model.isStale() ? 0.5 : 1)
         }
         .padding(m.padding)
         .frame(maxWidth: .infinity, maxHeight: layout == .panel ? nil : .infinity, alignment: .topLeading)
@@ -1016,9 +1065,13 @@ struct PanelContent: View {
                         .privacySensitive()
                 }
                 Spacer(minLength: 6)
-                LEDText(headerStatus, m.headerSize, dim: true)
-                    .fixedSize()
-                    .invalidatableContent()
+                if let note = staleNote {
+                    StaleNote(text: note, size: m.headerSize)
+                } else {
+                    LEDText(headerStatus, m.headerSize, dim: true)
+                        .fixedSize()
+                        .invalidatableContent()
+                }
             } else {
                 Spacer()
             }
@@ -1028,10 +1081,18 @@ struct PanelContent: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// The amber "Updated 3 min ago" / "Feeds resting until 18:40" that replaces the header status
+    /// while the data is stale (shorter in the small widget).
+    private var staleNote: String? {
+        guard let note = model.staleNote() else { return nil }
+        guard layout == .small else { return note }
+        return note.replacingOccurrences(of: "Updated ", with: "").replacingOccurrences(of: "Feeds resting until", with: "Resting ·")
+    }
+
     /// Right side of the header: what's useful at a glance for each size.
     private var headerStatus: String {
         let time = model.updated?.formatted(date: .omitted, time: .shortened)
-        let count = model.flights.isEmpty ? nil : "\(model.flights.count) in \(o.radius(model.radiusNM))"
+        let count = model.flights.isEmpty ? nil : "\(model.count) in \(o.radius(model.radiusNM))"
         switch layout {
         case .small: return time ?? ""
         case .medium: return [count, time].compactMap { $0 }.joined(separator: " · ")
@@ -1120,7 +1181,7 @@ struct PanelContent: View {
                     rows(shown)
                 }
                 Spacer(minLength: 0)
-                if o.showHeader { footerView(more: model.others.count - shown.count) }
+                if o.showHeader { footerView(more: model.count - (model.featured == nil ? 0 : 1) - shown.count) }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
@@ -1139,7 +1200,7 @@ struct PanelContent: View {
 
     private func footerView(more: Int) -> some View {
         HStack {
-            let n = model.flights.count
+            let n = model.count
             LEDText("\(n) aircraft within \(o.radius(model.radiusNM))", 9, dim: true, weight: .semibold)
             Spacer(minLength: 6)
             if more > 0 { LEDText("+\(more) more", 9, dim: true, weight: .semibold).fixedSize() }
@@ -1186,7 +1247,17 @@ extension PanelModel {
             sampleFlight("acbdce", "UAL2033", "N37522", "B39M", 33_000, 0, 455, 245, 41.7, 235, 39.40, -105.30,
                          ("United Airlines", "UA2033", "UA", den, lax), "Boeing 737 MAX 9"),
         ]
-        return PanelModel(flights: flights, placeName: "Denver", radiusNM: 50, updated: Date())
+        var m = PanelModel(flights: flights, placeName: "Denver", radiusNM: 50, updated: Date())
+        #if DEBUG
+        // Snapshot renders (see AppDelegate): FLIGHTDESK_SNAPSHOT_AGE=<seconds> draws the sky as that
+        // old (stale), FLIGHTDESK_SNAPSHOT_TOTAL=<n> as n aircraft in range, FLIGHTDESK_SNAPSHOT_RESTING=1
+        // with the feeds resting for 20 minutes.
+        let env = ProcessInfo.processInfo.environment
+        if let age = env["FLIGHTDESK_SNAPSHOT_AGE"].flatMap(TimeInterval.init) { m.updated = Date() - age }
+        if let total = env["FLIGHTDESK_SNAPSHOT_TOTAL"].flatMap(Int.init) { m.total = total }
+        if env["FLIGHTDESK_SNAPSHOT_RESTING"] != nil { m.restingUntil = Date() + 1_200 }
+        #endif
+        return m
     }()
 
     /// A sample flight built from a feed record, as the live data would be.
