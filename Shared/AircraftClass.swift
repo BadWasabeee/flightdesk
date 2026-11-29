@@ -7,7 +7,7 @@ enum AircraftClass: Equatable {
     init(typeCode: String) {
         let t = typeCode.uppercased()
         func starts(_ prefixes: [String]) -> Bool { prefixes.contains { t.hasPrefix($0) } }
-        if starts(["A30", "A31", "A33", "A34", "A35", "A38", "B74", "B76", "B77", "B78", "MD11", "DC10",
+        if starts(["A30", "A310", "A33", "A34", "A35", "A38", "B74", "B76", "B77", "B78", "MD11", "DC10",
                    "IL96", "A124", "A225", "KC10", "KC46", "B52", "A400"]) || ["C5M", "C17"].contains(t) {
             self = .wideBody
         } else if starts(["A19N", "A20N", "A21N", "A318", "A319", "A320", "A321", "B73", "B75", "B38M", "B39M",

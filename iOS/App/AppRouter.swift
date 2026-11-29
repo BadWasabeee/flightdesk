@@ -10,8 +10,9 @@ final class AppRouter: ObservableObject {
 
     enum TabID: Hashable { case radar, logbook, settings }
 
-    /// The sheet's smallest height: the search field and tab bar over a full-screen map.
-    static let peek = PresentationDetent.height(212)
+    /// The sheet's smallest height: the title, search field, list header and the nearest flight's
+    /// row, all clear of the floating tab bar, over a full-screen map.
+    static let peek = PresentationDetent.height(290)
     static let detents: Set<PresentationDetent> = [peek, .medium, .large]
 
     @Published var tab: TabID = .radar {

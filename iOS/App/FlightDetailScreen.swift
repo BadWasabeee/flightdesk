@@ -26,6 +26,7 @@ private struct DetailCards: View {
     var body: some View {
         FlightDetailSidebar(model: model)
             .environment(\.displayOptions, model.display)
+            .environment(\.closeFlightDetail) { [router] in router.closeDetail() }
             .scrollContentBackground(.hidden)
             // The cards' header carries the flight number; a title would repeat it.
             .navigationTitle("")

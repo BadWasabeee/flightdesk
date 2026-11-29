@@ -156,7 +156,7 @@ extension AircraftReport {
         var altitude = 0
         if case .feet(let ft)? = a.alt_baro { altitude = ft }
         flight = Flight(id: a.hex, callsign: (a.flight ?? "").trimmingCharacters(in: .whitespaces),
-                        reg: a.r ?? a.hex.uppercased(), typeCode: a.t ?? "", altitude: altitude,
+                        reg: a.r ?? "", typeCode: a.t ?? "", altitude: altitude,
                         verticalRate: a.baro_rate ?? a.geom_rate ?? 0, speed: a.gs ?? 0,
                         track: a.track ?? a.true_heading, lat: pos.lat, lon: pos.lon, observer: observer)
         if a.desc != nil || a.ownOp != nil {
@@ -341,7 +341,7 @@ enum DetailFormat {
         guard let f else { return "" }
         var parts: [String] = []
         if let r = f.route { parts.append("\(r.from.code) → \((f.destination ?? r.to).code)") }
-        if !f.airlineName.isEmpty { parts.append(f.airlineName) } else if let model = f.aircraft?.model { parts.append(model) }
+        if !f.airlineName.isEmpty { parts.append(f.airlineName) } else if !f.modelName.isEmpty { parts.append(f.modelName) }
         return parts.joined(separator: " · ")
     }
 
@@ -456,6 +456,63 @@ enum DetailFormat {
         case .final(let t): return ArrivalTiming(label: "Arrival", time: at(t), detail: "in \(FlightMath.durationText(t)) · on final")
         case .estimate(let t): return ArrivalTiming(label: "Arrival (est.)", time: at(t), detail: "in about \(FlightMath.durationText(t))")
         }
+    }
+
+    // MARK: Weather order
+
+    /// Which airport's weather the detail lists first.
+    enum WeatherRole: String, Equatable { case departure = "Departure", arrival = "Arrival" }
+
+    /// Departure first until the flight is past halfway (or on the ground at its destination),
+    /// then arrival first: that's the weather that matters next.
+    static func weatherOrder(progress: Double?) -> [WeatherRole] {
+        (progress ?? 0) > 0.5 ? [.arrival, .departure] : [.departure, .arrival]
+    }
+
+    // MARK: Centre on aircraft
+
+    /// The span "Center on Aircraft" uses: the default (about 60 nm across) unless the map is
+    /// already closer, so centring never zooms out.
+    static func centreSpan(current: Double?, standard: Double = 1.0) -> Double {
+        guard let current, current > 0 else { return standard }
+        return min(current, standard)
+    }
+
+    // MARK: Not tracked
+
+    /// What a detail opened by hex shows before (or instead of) the flight.
+    enum LoadState: Equatable {
+        /// Still waiting for the first answer.
+        case loading
+        /// The flight is known (live, or its last known state).
+        case shown
+        /// The feeds don't have this aircraft right now (or couldn't be reached a few times running).
+        case notTracked
+    }
+
+    /// Polls that may fail before a detail without a flight stops waiting.
+    static let failuresBeforeGivingUp = 3
+
+    /// A detail without a flight gives up on "Looking up…" after one answer that has no
+    /// position for it, or after `failuresBeforeGivingUp` failed polls.
+    static func loadState(hasFlight: Bool, missedPolls: Int, failedPolls: Int) -> LoadState {
+        if hasFlight { return .shown }
+        if missedPolls > 0 || failedPolls >= failuresBeforeGivingUp { return .notTracked }
+        return .loading
+    }
+
+    /// What the logbook remembers about an aircraft that isn't being tracked: "Last seen 3 h ago
+    /// as UAL2723 · Boeing 737-800 · closest 4.2 nm". Nil when it's not in the log.
+    static func lastSeenSummary(_ e: LogEntry?, units: UnitSystem, now: Date = Date(),
+                                locale: Locale = .autoupdatingCurrent) -> String? {
+        guard let e else { return nil }
+        var head = "Last seen \(ago(e.lastSeen, now: now))"
+        if let cs = e.callsigns.last, !cs.isEmpty { head += " as \(cs)" }
+        var parts = [head]
+        if !e.registration.isEmpty { parts.append(e.registration) }
+        if !e.typeCode.isEmpty { parts.append(e.typeCode) }
+        parts.append("closest \(MeasureFormat.distance(e.closestNM, units: units, locale: locale))")
+        return parts.joined(separator: " · ")
     }
 
     /// How much to draw for other aircraft at a map zoom level (visible latitude span in degrees):

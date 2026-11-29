@@ -83,10 +83,11 @@ final class FlightCoreTests: XCTestCase {
 
     func testUnitFormatting() {
         var o = DisplayOptions()
-        XCTAssertEqual(o.distance(10), "10.0NM")
+        XCTAssertEqual(o.distance(10), "10NM")   // MeasureFormat: whole numbers from 10
+        XCTAssertEqual(o.distance(3.71), "3.7NM")
         XCTAssertEqual(o.speed(100), "100KT")
         o.units = .metric
-        XCTAssertEqual(o.distance(10), "18.5KM")
+        XCTAssertEqual(o.distance(10), "19KM")
         XCTAssertEqual(o.speed(100), "185KMH")
         XCTAssertEqual(o.altitude(10_000), "3,048M")
         o.style = .standard

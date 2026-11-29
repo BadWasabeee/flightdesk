@@ -322,16 +322,16 @@ struct WidgetAppearanceSections: View {
                     ForEach(BoardStyle.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                LabeledContent("LED color") {
-                    HStack(spacing: 10) {
-                        ForEach(LEDTheme.allCases, id: \.self) { t in swatch(t) }
+                // LED-only options appear only with the LED style.
+                if !store.settings.display.isStandard {
+                    LabeledContent("LED color") {
+                        HStack(spacing: 10) {
+                            ForEach(LEDTheme.allCases, id: \.self) { t in swatch(t) }
+                        }
                     }
+                    Toggle("LED glow", isOn: $store.settings.display.glow)
+                    Toggle("Dot-matrix texture", isOn: $store.settings.display.dotMatrix)
                 }
-                .disabled(store.settings.display.isStandard)
-                Toggle("LED glow", isOn: $store.settings.display.glow)
-                    .disabled(store.settings.display.isStandard)
-                Toggle("Dot-matrix texture", isOn: $store.settings.display.dotMatrix)
-                    .disabled(store.settings.display.isStandard)
             }
 
             Section {
@@ -653,9 +653,14 @@ struct FlightDeskServerSection: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text("The token is kept in the Keychain on \(DeviceName.this) and sent only to this server.")
-                Link("How to set up a FlightDesk server", destination: Self.guideURL)
+                    .foregroundStyle(.secondary)
+                // Styled as a link (accent colour), not grey footer text.
+                Link(destination: Self.guideURL) {
+                    Label("How to set up a FlightDesk server", systemImage: "arrow.up.forward.square")
+                }
+                .foregroundStyle(Color.accentColor)
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption)
         }
         .onAppear(perform: loadToken)
         .onChange(of: settings) { old, new in

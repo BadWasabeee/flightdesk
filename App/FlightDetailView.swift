@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import MapKit
 
@@ -18,6 +19,9 @@ final class FlightDetailModel: ObservableObject {
     @Published private(set) var isLive = false { didSet { if isLive != oldValue { updatePaths() } } }
     /// When the most recent position was received, once a poll has returned one.
     @Published private(set) var lastSeen: Date?
+    /// Polls so far that found nothing for this aircraft, and that failed outright (see `DetailFormat.loadState`).
+    @Published private(set) var missedPolls = 0
+    @Published private(set) var failedPolls = 0
     /// Positions observed while the view has been showing this aircraft, oldest first.
     @Published private(set) var trail: [TimedPoint] = [] { didSet { updatePaths() } }
     /// The flight's recorded track from OpenSky, when available.
@@ -85,8 +89,8 @@ final class FlightDetailModel: ObservableObject {
     private static let nearbyInterval: Duration = .seconds(15)
     /// OpenSky's anonymous quota is small, so the recorded track is refreshed sparingly.
     private static let historyInterval: Duration = .seconds(180)
-    /// A position older than this counts as no longer live.
-    private static let staleAfter: TimeInterval = 60
+    /// A position older than this counts as no longer live (the same limit as the panel and radar).
+    private static let staleAfter: TimeInterval = PanelModel.staleAfter
     /// Airframes.io is a community service, so ACARS is checked every couple of minutes.
     private static let acarsInterval: Duration = .seconds(120)
     /// Weather is cached by `WeatherService` (METARs 10 min, TAFs 30), so this only picks up route changes.
@@ -123,7 +127,9 @@ final class FlightDetailModel: ObservableObject {
         candidateRoute = snapshot?.route
         aircraftInfo = snapshot?.aircraft
         squawk = snapshot?.squawk
-        isLive = snapshot != nil
+        // A snapshot can be from a cached list: it's only live while its position is fresh.
+        lastSeen = snapshot?.positionDate
+        isLive = snapshot?.positionAge().map { $0 < Self.staleAfter } ?? false
         // The snapshot can be minutes old, so it only stands in until the first live position.
         if let snapshot { trail = [TimedPoint(point: snapshot.geoPoint, time: .distantPast)] }
         updatePaths()
@@ -169,9 +175,9 @@ final class FlightDetailModel: ObservableObject {
     /// Looks up the airframe photo (by hex, then registration) and downloads the image.
     private func loadPhoto() async {
         // Give the first live poll a moment to supply the registration for the fallback lookup.
-        if flight == nil || flight?.reg == hex.uppercased() { try? await Task.sleep(for: .seconds(1)) }
+        if flight?.registration == nil { try? await Task.sleep(for: .seconds(1)) }
         guard !Task.isCancelled else { return }
-        guard let found = await AircraftPhotos.shared.photo(hex: hex, registration: flight?.reg) else {
+        guard let found = await AircraftPhotos.shared.photo(hex: hex, registration: flight?.registration) else {
             if !Task.isCancelled { photo = .unavailable }
             return
         }
@@ -318,6 +324,7 @@ final class FlightDetailModel: ObservableObject {
             report = try await FlightDetailService.report(hex: hex, preferCache: hadFullReport)
         } catch {
             fdLog.info("Detail poll for \(self.hex, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            if !Task.isCancelled { failedPolls += 1 }
             // Don't claim "Live" forever while the network is down.
             if let seen = lastSeen, -seen.timeIntervalSinceNow > Self.staleAfter { isLive = false }
             return
@@ -325,6 +332,7 @@ final class FlightDetailModel: ObservableObject {
         guard !Task.isCancelled else { return }
         guard let report else {
             isLive = false
+            missedPolls += 1
             return
         }
         // A cached nearby list can be older than the last report shown (and never has ground
@@ -378,6 +386,11 @@ final class FlightDetailModel: ObservableObject {
     static func subtitle(for f: Flight?) -> String { DetailFormat.subtitle(for: f) }
 
     var title: String { Self.title(for: flight, hex: hex) }
+
+    /// Whether to keep showing "Looking up…", show the flight, or say it isn't being tracked.
+    var loadState: DetailFormat.LoadState {
+        DetailFormat.loadState(hasFlight: flight != nil, missedPolls: missedPolls, failedPolls: failedPolls)
+    }
     var subtitle: String { Self.subtitle(for: flight) }
 
     /// What's unusual: an emergency squawk, a diversion or return, or a holding pattern.
@@ -412,13 +425,12 @@ final class FlightDetailModel: ObservableObject {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    /// Arrival state while live: landed, landing, or an estimate at the current ground speed. Nil on
-    /// final approach, where the position card gives the touchdown time instead.
-    var arrival: DetailFormat.Arrival? {
-        guard isLive, let f = flight, let left = remainingNM else { return nil }
-        if case .finalApproach? = runwayPhase { return nil }
-        return DetailFormat.arrival(remainingNM: left, speedKT: f.speed, altitudeFt: f.altitude,
-                                    verticalRate: f.verticalRate, onGround: onGround)
+    /// What the route card can honestly say about the arrival while live: landed, landing, on
+    /// final (time to the threshold), being sequenced, or an en-route estimate (see `DetailFormat.arrivalState`).
+    var arrival: DetailFormat.ArrivalState? {
+        guard isLive, let f = flight, let to = f.destination, let left = remainingNM else { return nil }
+        return DetailFormat.arrivalState(for: f, destination: to, remainingNM: left, onGround: onGround,
+                                         runwayPhase: runwayPhase, trail: trail)
     }
 
     private func updatePaths() {
@@ -510,8 +522,7 @@ final class FlightDetailModel: ObservableObject {
     /// The photo's page, or a Planespotters search for the registration.
     var planespottersURL: URL? {
         if case .loaded(let p, _) = photo { return p.pageURL }
-        guard let reg = flight?.reg.trimmingCharacters(in: .whitespaces), !reg.isEmpty,
-              reg.uppercased() != hex.uppercased() else { return nil }
+        guard let reg = flight?.registration else { return nil }
         return RemoteURL.make("https://www.planespotters.net/search", query: [("q", reg)])
     }
 
@@ -571,6 +582,8 @@ struct FlightDetailView: View {
     var startDistance: Double? = nil
     /// Reports the map's camera distance as the user zooms (the host keeps it for the next plane).
     var onDistanceChange: ((Double) -> Void)? = nil
+    /// Zoom requests from the host's menu (⌘+ / ⌘−): the factor to scale the camera distance by.
+    var zoomRequests: AnyPublisher<Double, Never>? = nil
     @State private var camera: MapCameraPosition = .automatic
     @State private var latitudeSpan: Double = 180
     /// The map's camera as last reported, so a switch can keep the user's zoom level.
@@ -585,6 +598,11 @@ struct FlightDetailView: View {
         // The camera follows the aircraft, never the route: a route or track loading doesn't move it.
         .onChange(of: model.hex, initial: true) { centreOnAircraft() }
         .onChange(of: model.flight != nil) { if centredHex != model.hex { centreOnAircraft() } }
+        .onReceive(zoomRequests ?? Empty().eraseToAnyPublisher()) { factor in
+            guard let c = visibleCamera else { return }
+            setCamera(.camera(MapCamera(centerCoordinate: c.centerCoordinate, distance: max(500, c.distance * factor),
+                                        heading: c.heading, pitch: c.pitch)))
+        }
         #if DEBUG
         // FLIGHTDESK_UI_FRAME=whole presses Show Whole Flight once the track has had time to load.
         .task(id: model.hex) {
@@ -633,32 +651,32 @@ struct FlightDetailView: View {
         .animation(.easeInOut(duration: 0.2), value: model.hex)
     }
 
-    /// Map framing controls, styled like MapKit's own zoom control.
+    /// Map framing controls: standard-sized, legible buttons in a material panel.
     private var mapControls: some View {
         VStack(spacing: 0) {
             mapButton("Show Whole Flight", "point.topleft.down.to.point.bottomright.curvepath", action: frameFlight)
-            Divider().frame(width: 20)
+            Divider().frame(width: 26)
             mapButton("Center on Aircraft", "scope", action: frameAircraft)
                 .disabled(model.flight == nil)
             if observerPoint() != nil {
-                Divider().frame(width: 20)
+                Divider().frame(width: 26)
                 mapButton("Show Flights Near You (\(model.display.radius(model.radiusNM)))", "location.circle", action: frameNearby)
             }
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
     }
 
     private func mapButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 30, height: 28)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary)
         .help(title)
         .accessibilityLabel(title)
     }
@@ -707,10 +725,10 @@ struct FlightDetailView: View {
         move(to: fr)
     }
 
-    /// Centres on the aircraft, about 60 nm across.
+    /// Centres on the aircraft, about 60 nm across, or closer if the map is already zoomed in further.
     private func frameAircraft() {
         guard let f = model.flight else { return }
-        let d = 1.0
+        let d = DetailFormat.centreSpan(current: latitudeSpan < 180 ? latitudeSpan : nil)
         move(to: MKCoordinateRegion(center: f.geoPoint.coordinate,
                                     span: MKCoordinateSpan(latitudeDelta: d, longitudeDelta: d / max(0.2, cos(f.lat * .pi / 180)))))
     }
@@ -993,12 +1011,14 @@ struct FlightDetailSidebar: View {
                     weatherCard
                     if Shared.location != nil { fromYouCard(f) }
                     // Mostly airliners use ACARS; for other aircraft the section appears once something is heard.
-                    if f.looksLikeAirline || model.acars.hasMessages { AcarsSection(state: model.acars, route: model.acarsRoute) }
+                    if f.looksLikeAirline || model.acars.hasMessages { AcarsCard(state: model.acars, route: model.acarsRoute) }
                     aircraftCard(f)
                     linksCard(f)
                 }
                 .padding(16)
             }
+        } else if model.loadState == .notTracked {
+            NotTrackedView(model: model)
         } else {
             VStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -1062,13 +1082,14 @@ struct FlightDetailSidebar: View {
         }
     }
 
-    /// "Southwest Airlines · SWA2383": who flies it, plus the callsign when it differs from the number.
+    /// "WN2383 · Southwest Airlines": the IATA flight number, who flies it, plus the callsign when it differs from the title.
     private func identityLine(_ f: Flight) -> String {
         var parts: [String] = []
+        if let number = f.secondaryNumber { parts.append(number) }
         if !f.airlineName.isEmpty {
             parts.append(f.airlineName)
-        } else if let m = f.aircraft?.model {
-            parts.append(m)
+        } else if !f.modelName.isEmpty {
+            parts.append(f.modelName)
         } else if !f.looksLikeAirline {
             parts.append("Private / general aviation")
         }
@@ -1105,7 +1126,7 @@ struct FlightDetailSidebar: View {
                     }
                     .buttonStyle(.plain)
                     .help("Open this photo on Planespotters.net")
-                    .accessibilityLabel("Photo of \(model.flight?.reg ?? model.hex.uppercased()), \(photo.credit)")
+                    .accessibilityLabel("Photo of \(model.flight?.registration ?? model.hex.uppercased()), \(photo.credit)")
                     Link(photo.credit, destination: photo.pageURL)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -1218,17 +1239,8 @@ struct FlightDetailSidebar: View {
                     TimingRow(label: "Departed", time: departed.formatted(date: .omitted, time: .shortened),
                               detail: departureRunway.map { "\(DetailFormat.ago(departed)) · RWY \($0)" } ?? DetailFormat.ago(departed))
                 }
-                switch arrival {
-                case .landed?:
-                    TimingRow(label: "Arrival", time: "Landed", detail: nil)
-                case .landing?:
-                    TimingRow(label: "Arrival", time: "Landing now", detail: nil)
-                case .estimate(let t)?:
-                    TimingRow(label: "Arrival (est.)",
-                              time: "≈ " + Date().addingTimeInterval(t).formatted(date: .omitted, time: .shortened),
-                              detail: "in \(FlightMath.durationText(t)) at current speed")
-                case nil:
-                    EmptyView()
+                if let t = arrival.map({ DetailFormat.timing($0) }) {
+                    TimingRow(label: t.label, time: t.time, detail: t.detail)
                 }
             }
         }
@@ -1298,7 +1310,9 @@ struct FlightDetailSidebar: View {
 
     /// Latest METAR for the departure and arrival airports (and the arrival TAF), from aviationweather.gov.
     @ViewBuilder private var weatherCard: some View {
-        let stations = [("Departure", model.departureWeather), ("Arrival", model.arrivalWeather)]
+        // Past halfway the arrival's weather matters more, so it leads.
+        let stations = DetailFormat.weatherOrder(progress: model.flight?.progress)
+            .map { ($0.rawValue, $0 == .departure ? model.departureWeather : model.arrivalWeather) }
             .compactMap { role, c in c.flatMap { $0.metar == nil ? nil : (role, $0) } }
         if !stations.isEmpty {
             DetailCard("Weather") {
@@ -1358,18 +1372,18 @@ struct FlightDetailSidebar: View {
     // MARK: Aircraft
 
     private func aircraftCard(_ f: Flight) -> some View {
-        var rows: [(String, String)] = []
-        if let m = f.aircraft?.model { rows.append(("Model", m)) }
-        if !f.typeCode.isEmpty { rows.append(("Type", f.typeCode)) }
-        rows.append(("Registration", f.reg))
-        rows.append(("ICAO hex", f.id.uppercased()))
-        if let owner = f.aircraft?.owner, owner != f.airlineName { rows.append(("Operator", owner)) }
-        if let year = model.buildYear { rows.append(("Built", DetailFormat.built(year))) }
+        var rows: [(String, String, String?)] = []
+        if !f.modelName.isEmpty, f.modelName != f.typeCode { rows.append(("Model", f.modelName, f.modelVariant)) }
+        if !f.typeCode.isEmpty { rows.append(("Type", f.typeCode, nil)) }
+        if let reg = f.registration { rows.append(("Registration", reg, nil)) }
+        rows.append(("ICAO hex", f.id.uppercased(), nil))
+        if let owner = f.aircraft?.owner, owner != f.airlineName { rows.append(("Operator", owner, nil)) }
+        if let year = model.buildYear { rows.append(("Built", DetailFormat.built(year), nil)) }
         return DetailCard("Aircraft") {
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
                     if i > 0 { Divider() }
-                    InfoRow(label: row.0, value: row.1)
+                    InfoRow(label: row.0, value: row.1, detail: row.2)
                 }
             }
         }
@@ -1403,6 +1417,39 @@ struct FlightDetailSidebar: View {
         let sub = DetailFormat.subtitle(for: f)
         let title = DetailFormat.title(for: f, hex: model.hex)
         return sub.isEmpty ? title : "\(title) · \(sub)"
+    }
+}
+
+// MARK: - Not tracked
+
+/// Shown instead of a spinner when the feeds have no position for the aircraft: what the logbook
+/// remembers about it, a link to look it up on adsb.lol, and Back (the host's dismiss, when it has one).
+private struct NotTrackedView: View {
+    @ObservedObject var model: FlightDetailModel
+    @ObservedObject private var log = SpottingLogStore.shared
+    @Environment(\.closeFlightDetail) private var close
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Not Being Tracked Right Now", systemImage: "antenna.radiowaves.left.and.right.slash")
+        } description: {
+            VStack(spacing: 6) {
+                Text("No receiver is reporting \(model.hex.uppercased()) at the moment. It may have landed, "
+                     + "flown out of coverage or turned its transponder off.")
+                if let seen = DetailFormat.lastSeenSummary(log.log[model.hex], units: model.display.units) {
+                    Text(seen).font(.callout).foregroundStyle(.primary)
+                }
+            }
+        } actions: {
+            if let close {
+                Button("Back") { close() }
+                    .buttonStyle(.borderedProminent)
+            }
+            if let url = model.adsbLolURL {
+                Link("Look Up on adsb.lol", destination: url)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -1498,366 +1545,6 @@ extension FlightCategory {
         case .ifr: .red
         case .lifr: Color(red: 0.85, green: 0.1, blue: 0.85)
         }
-    }
-}
-
-// MARK: - ACARS
-
-/// ACARS messages heard for the flight, newest first, with any decoded OOOI times and route fixes.
-private struct AcarsSection: View {
-    let state: AcarsState
-    /// The route decoded from the messages, for the waypoint chips.
-    let route: AcarsRoute?
-    @State private var showAll = false
-    @State private var expanded: Set<String> = []
-    @State private var limit = AcarsSection.pageSize
-
-    private static let pageSize = 20
-    private static let creditURL = URL(string: "https://airframes.io")!
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            header
-            switch state {
-            case .loading:
-                skeleton
-            case .unavailable:
-                DetailCard(nil) {
-                    note("ACARS messages couldn’t be loaded", symbol: "exclamationmark.triangle",
-                         detail: "Airframes.io didn’t respond. FlightDesk will try again in a couple of minutes.")
-                }
-            case .none:
-                emptyState(hidden: 0)
-            case .loaded(let f):
-                loaded(f)
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text("ACARS")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
-            if case .loaded(let f) = state, case let n = f.visibleMessages(showAll: showAll).count, n > 0 {
-                Text("\(n)")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 1)
-                    .background(Capsule().fill(Color.primary.opacity(0.07)))
-                    .accessibilityLabel(n == 1 ? "1 message" : "\(n) messages")
-            }
-            Spacer()
-            Link("via Airframes.io", destination: Self.creditURL)
-                .font(.caption)
-                .help("Data provided by Airframes.io and its community of feeders")
-        }
-        .padding(.horizontal, 2)
-    }
-
-    @ViewBuilder private func loaded(_ f: AcarsFlight) -> some View {
-        let visible = f.visibleMessages(showAll: showAll)
-        let hidden = f.messages.count - f.visibleMessages(showAll: false).count
-        if visible.isEmpty {
-            emptyState(hidden: hidden)
-        } else {
-            if !f.times.isEmpty { OOOIRow(times: f.times) }
-            if let route, !route.waypoints.isEmpty { WaypointChips(waypoints: route.waypoints) }
-            DetailCard(nil) {
-                TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                    VStack(spacing: 0) {
-                        ForEach(Array(visible.prefix(limit).enumerated()), id: \.element.id) { i, m in
-                            if i > 0 { Divider() }
-                            AcarsRow(message: m, now: ctx.date, isExpanded: expanded.contains(m.id)) {
-                                if expanded.remove(m.id) == nil { expanded.insert(m.id) }
-                            }
-                        }
-                    }
-                }
-            }
-            HStack(spacing: 10) {
-                if hidden > 0 || showAll {
-                    Toggle("Show link messages\(hidden > 0 ? " (\(hidden))" : "")", isOn: $showAll)
-                        .checkboxToggleStyle()
-                        .help("Keep-alives, link tests and other link maintenance")
-                }
-                Spacer()
-                if visible.count > limit {
-                    Button("Show \(min(Self.pageSize, visible.count - limit)) More") { limit += Self.pageSize }
-                        .linkButtonStyle()
-                }
-            }
-            .font(.caption)
-            .padding(.horizontal, 2)
-        }
-    }
-
-    @ViewBuilder private func emptyState(hidden: Int) -> some View {
-        DetailCard(nil) {
-            note("No ACARS heard for this flight yet", symbol: "antenna.radiowaves.left.and.right",
-                 detail: "ACARS is picked up by volunteer receivers, so coverage varies from place to place.")
-        }
-        if hidden > 0 {
-            Button("Show \(hidden) link \(hidden == 1 ? "message" : "messages")") { showAll = true }
-                .linkButtonStyle()
-                .font(.caption)
-                .padding(.horizontal, 2)
-        }
-    }
-
-    private func note(_ title: String, symbol: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: symbol).font(.callout)
-            Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var skeleton: some View {
-        DetailCard(nil) {
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach([150.0, 110, 170], id: \.self) { width in
-                    VStack(alignment: .leading, spacing: 6) {
-                        bar(width: width, height: 10)
-                        bar(width: nil, height: 8)
-                        bar(width: width + 40, height: 8)
-                    }
-                }
-            }
-            .padding(.vertical, 6)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Loading ACARS messages")
-    }
-
-    private func bar(width: CGFloat?, height: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 3, style: .continuous)
-            .fill(Color.primary.opacity(0.07))
-            .frame(maxWidth: width ?? .infinity, alignment: .leading)
-            .frame(height: height)
-    }
-}
-
-/// One ACARS message: what it is, which way and over which link, when, what it says (when it
-/// could be decoded) and its text as sent.
-private struct AcarsRow: View {
-    let message: AcarsMessage
-    let now: Date
-    let isExpanded: Bool
-    let toggle: () -> Void
-    @State private var showRaw = false
-
-    /// Something was decoded, so the text as sent moves behind a disclosure.
-    private var isDecoded: Bool { message.summary != nil || message.decodedText != nil || !message.fields.isEmpty }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                if let d = message.direction {
-                    Image(systemName: d == .downlink ? "arrow.up" : "arrow.down")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
-                        .help(d == .downlink ? "Air-to-ground (downlink)" : "Ground-to-air (uplink)")
-                }
-                Text(message.plainLabel).font(.callout.weight(.semibold)).lineLimit(1)
-                if let label = message.label {
-                    Text(label).font(.caption.monospaced()).foregroundStyle(.tertiary)
-                }
-                Spacer(minLength: 4)
-                Text(message.link)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4).padding(.vertical, 1)
-                    .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(Color.secondary.opacity(0.5), lineWidth: 0.5))
-                Text(DetailFormat.ago(message.time, now: now))
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .help(timeHelp)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(spokenHeader)
-            if let summary = message.summary {
-                Text(summary)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !message.fields.isEmpty {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 2) {
-                    ForEach(Array(message.fields.enumerated()), id: \.offset) { _, field in
-                        GridRow {
-                            Text(field.name).foregroundStyle(.secondary)
-                            Text(field.value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .font(.caption)
-                .accessibilityElement(children: .combine)
-            }
-            if let inner = message.decodedText {
-                body(inner, label: "Decoded text")
-            }
-            if !message.text.isEmpty {
-                if isDecoded {
-                    DisclosureGroup("Raw", isExpanded: $showRaw) {
-                        Text(message.text)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Raw text: \(message.text)")
-                    }
-                    .font(.caption)
-                } else {
-                    body(message.text, label: "Text")
-                }
-            }
-        }
-        .padding(.vertical, 8)
-        .accessibilityElement(children: .contain)
-    }
-
-    /// `text` in monospace, three lines at first with Show More when it's longer.
-    @ViewBuilder private func body(_ text: String, label: String) -> some View {
-        Text(text)
-            .font(.system(.caption, design: .monospaced))
-            .lineLimit(isExpanded ? nil : 3)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel("\(label): \(text)")
-        if text.count > 120 || text.split(separator: "\n", omittingEmptySubsequences: false).count > 3 {
-            Button(isExpanded ? "Show Less" : "Show More", action: toggle)
-                .linkButtonStyle()
-                .font(.caption)
-        }
-    }
-
-    private var timeHelp: String {
-        var parts = ["\(message.time.formatted(date: .abbreviated, time: .standard)) (\(AcarsMessage.utc(message.time)))"]
-        if let station = message.station { parts.append("Heard by \(station)") }
-        return parts.joined(separator: " · ")
-    }
-
-    private var spokenHeader: String {
-        var parts = [message.plainLabel]
-        if let label = message.label { parts.append("label \(label)") }
-        switch message.direction {
-        case .downlink?: parts.append("air to ground")
-        case .uplink?: parts.append("ground to air")
-        case nil: break
-        }
-        parts.append(message.link)
-        parts.append(DetailFormat.ago(message.time, now: now))
-        return parts.joined(separator: ", ")
-    }
-}
-
-/// Out · Off · On · In times reported over ACARS, in local time.
-private struct OOOIRow: View {
-    let times: [OOOIEvent: Date]
-
-    var body: some View {
-        DetailCard(nil) {
-            HStack(spacing: 0) {
-                ForEach(OOOIEvent.allCases, id: \.self) { e in
-                    VStack(spacing: 2) {
-                        Text(e.title).font(.caption).foregroundStyle(.secondary)
-                        Text(times[e].map { $0.formatted(date: .omitted, time: .shortened) } ?? "—")
-                            .font(.callout.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(times[e] == nil ? .tertiary : .primary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .help(times[e].map { AcarsMessage.utc($0) } ?? "Not reported")
-                }
-            }
-            .padding(.vertical, 2)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Gate and runway times: " + OOOIEvent.allCases.compactMap { e in
-            times[e].map { "\(e.title) \($0.formatted(date: .omitted, time: .shortened))" }
-        }.joined(separator: ", "))
-    }
-}
-
-/// The route waypoints the messages name, as chips: solid when placed on the map, dashed when
-/// the name isn't in the bundled navigation data.
-private struct WaypointChips: View {
-    let waypoints: [RouteWaypoint]
-    private static let maxShown = 40
-
-    var body: some View {
-        let placed = waypoints.filter { $0.point != nil }.count
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Route (\(placed) of \(waypoints.count) waypoints located)").font(.caption).foregroundStyle(.secondary)
-            FlowLayout(spacing: 4) {
-                ForEach(Array(waypoints.prefix(Self.maxShown).enumerated()), id: \.offset) { _, w in
-                    chip(w)
-                }
-                if waypoints.count > Self.maxShown {
-                    Text("+\(waypoints.count - Self.maxShown)").font(.caption).foregroundStyle(.secondary).padding(.vertical, 2)
-                }
-            }
-        }
-        .padding(.horizontal, 2)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Route waypoints: " + waypoints.map { $0.point == nil ? "\($0.label), not located" : $0.label }
-            .joined(separator: ", "))
-    }
-
-    private func chip(_ w: RouteWaypoint) -> some View {
-        let placed = w.point != nil
-        return Text(w.label)
-            .font(.caption.monospaced())
-            .foregroundStyle(placed ? .primary : .secondary)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Capsule().fill(placed ? Color.accentColor.opacity(0.14) : Color.clear))
-            .overlay(Capsule().strokeBorder(placed ? Color.accentColor.opacity(0.35) : Color.secondary.opacity(0.45),
-                                            style: StrokeStyle(lineWidth: 0.75, dash: placed ? [] : [2, 2])))
-            .help(placed ? w.name : "\(w.name) isn’t in FlightDesk’s navigation data, so it isn’t drawn")
-            .textSelection(.enabled)
-    }
-}
-
-/// Lays subviews out left to right, wrapping onto new rows.
-private struct FlowLayout: Layout {
-    var spacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        let frames = layout(subviews, width: width)
-        let used = frames.map(\.maxX).max() ?? 0
-        return CGSize(width: proposal.width ?? used, height: frames.map(\.maxY).max() ?? 0)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (frame, view) in zip(layout(subviews, width: bounds.width), subviews) {
-            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
-        }
-    }
-
-    private func layout(_ subviews: Subviews, width: CGFloat) -> [CGRect] {
-        var frames: [CGRect] = []
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        return frames
     }
 }
 
@@ -2005,18 +1692,23 @@ private struct DetailCard<Content: View>: View {
 private struct InfoRow: View {
     let label: String
     let value: String
+    /// A second, quieter line under the value (the exact model variant).
+    var detail: String? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label).foregroundStyle(.secondary).fixedSize()
             Spacer(minLength: 8)
             // Long values (e.g. "29.56 inHg · 1001 hPa") wrap rather than truncate.
-            Text(value)
-                .multilineTextAlignment(.trailing)
-                .monospacedDigit()
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .layoutPriority(1)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(value)
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            }
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
         }
         .font(.callout)
         .padding(.vertical, 6)
@@ -2152,6 +1844,18 @@ private struct SkyDome: View {
 }
 
 // MARK: - Opening other flights
+
+private struct CloseFlightDetailKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Leaves the detail (the host's Back), for the not-tracked state. Nil where there's nowhere to go back to.
+    var closeFlightDetail: (@MainActor () -> Void)? {
+        get { self[CloseFlightDetailKey.self] }
+        set { self[CloseFlightDetailKey.self] = newValue }
+    }
+}
 
 private struct OpenFlightDetailKey: EnvironmentKey {
     static let defaultValue: @MainActor (Flight) -> Void = { FlightDetail.show(hex: $0.id, snapshot: $0) }

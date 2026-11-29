@@ -211,7 +211,7 @@ struct WatchItem: Codable, Identifiable, Hashable {
         case .hex: f.id.lowercased() == value
         case .type: f.typeCode.uppercased() == value
         case .callsign: !f.callsign.isEmpty && f.callsign.uppercased().hasPrefix(value)
-        case .registration: !f.reg.isEmpty && Self.regKey(f.reg) == Self.regKey(value)
+        case .registration: f.registration.map { Self.regKey($0) == Self.regKey(value) } ?? false
         }
     }
 
@@ -444,8 +444,8 @@ extension SpotterAlert {
     /// aircraft lookup, else the ICAO type code.
     var aircraftName: String {
         if let t = entry?.type, !t.isEmpty { return t }
-        if let m = flight.aircraft?.model?.trimmingCharacters(in: .whitespaces), !m.isEmpty { return m }
-        return flight.typeCode.isEmpty ? "Aircraft" : flight.typeCode
+        let m = flight.modelName
+        return m.isEmpty ? "Aircraft" : m
     }
 
     /// e.g. "Airbus A321neo · 5.5 nm NW", "Boeing C-17A Globemaster III · overhead".
@@ -478,7 +478,7 @@ extension SpotterAlert {
         var d = display
         d.style = .standard
         let f = flight
-        let reg = entry?.registration.isEmpty == false ? entry!.registration : f.reg
+        let reg = entry?.registration.isEmpty == false ? entry!.registration : (f.registration ?? "")
         let op = entry?.operatorName.isEmpty == false ? entry!.operatorName : f.airlineName
         var who: [String] = [f.displayNumber]
         if !reg.isEmpty, reg != f.displayNumber { who.append(reg) }

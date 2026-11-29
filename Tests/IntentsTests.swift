@@ -47,7 +47,7 @@ final class IntentsTests: XCTestCase {
 
     func testMissingRouteFallsBackToCallsignAndTypeCode() {
         let text = FlightSpeech.summary(of: flight(), units: .imperial, locale: us)
-        XCTAssertEqual(text, "UAL1543, a B738, 4 nautical miles north at 7,300 feet, descending.")
+        XCTAssertEqual(text, "UAL1543, a Boeing 737, 4 nautical miles north at 7,300 feet, descending.")
         XCTAssertFalse(text.contains("from"))
     }
 
@@ -55,12 +55,12 @@ final class IntentsTests: XCTestCase {
         var f = flight(callsign: "", reg: "N172SP", type: "C172", alt: 2_480, rate: 0, dist: 1.0, dir: 90)
         f.aircraft = AircraftInfo(model: "Cessna 172S Skyhawk", owner: "Jane Doe")
         XCTAssertEqual(FlightSpeech.summary(of: f, units: .imperial, locale: us),
-                       "N172SP, a Cessna 172S Skyhawk, 1 nautical mile east at 2,500 feet.")
+                       "N172SP, a Cessna 172 Skyhawk, 1 nautical mile east at 2,500 feet.")
     }
 
     func testHelicopterWording() {
         var f = flight(callsign: "N911FL", reg: "N911FL", type: "EC35", alt: 950, rate: 0, dist: 0.3)
-        XCTAssertEqual(FlightSpeech.aircraftPhrase(of: f), "an EC35 helicopter")
+        XCTAssertEqual(FlightSpeech.aircraftPhrase(of: f), "an Airbus H135 helicopter")
         f.aircraft = AircraftInfo(model: "Airbus H135", owner: nil)
         XCTAssertEqual(FlightSpeech.summary(of: f, units: .imperial, locale: us),
                        "N911FL, an Airbus H135 helicopter, directly overhead at 950 feet.")
@@ -154,7 +154,7 @@ final class IntentsTests: XCTestCase {
         XCTAssertNil(e.situation)
         XCTAssertEqual(e.link, URL(string: "flightdesk://flight/a1b2c3"))
         XCTAssertTrue(e.summary.contains("8 kilometers north"))
-        XCTAssertEqual(e.subtitle, "Boeing 737 · ORD → DEN · 7.8 km N · 2,228 m")
+        XCTAssertEqual(e.subtitle, "Boeing 737-800 · ORD → DEN · 7.8 km N · 2,228 m")
     }
 
     func testEntityForPrivateAircraftHasNoAirlineOrRoute() {
@@ -164,7 +164,7 @@ final class IntentsTests: XCTestCase {
         XCTAssertNil(e.airline)
         XCTAssertNil(e.origin)
         XCTAssertNil(e.destination)
-        XCTAssertEqual(e.type, "C172")
+        XCTAssertEqual(e.type, "Cessna 172 Skyhawk")
         XCTAssertEqual(e.title, "N172SP")
         XCTAssertEqual(e.situation, "Radio failure · 7600")
     }

@@ -9,12 +9,31 @@ struct FlightRow: View {
     /// The spotting log had never seen this aircraft's type before.
     var firstSighting = false
     @Environment(\.displayOptions) private var o
+    @Environment(\.openFlightDetail) private var openDetail
 
-    /// The second line: the runway phase (tinted) ahead of the route, or the usual subtitle.
-    private var subtitle: Text {
-        guard let p = FlightRowText.phaseSubtitle(f, phase: phase, options: o) else { return Text(FlightRowText.subtitle(f)) }
-        let tag = Text(p.tag).foregroundStyle(phase?.isCaution == true ? Color.orange : Color.accentColor)
-        return p.rest.isEmpty ? tag : tag + Text(" · \(p.rest)")
+    /// The route, with the scheduled destination struck through while diverting ("AUS → ~~EWR~~ ORD").
+    private func routeText(_ r: FlightRowText.RouteParts) -> Text {
+        var t = Text("\(r.from) → ")
+        if let replaced = r.replaced { t = t + Text(replaced).strikethrough() + Text(" ") }
+        return t + Text(r.to)
+    }
+
+    /// What follows the route (or stands in for it): the type, or the airline without a route.
+    private func plainSubtitle() -> Text {
+        guard let r = FlightRowText.routeParts(f) else { return Text(FlightRowText.subtitle(f)) }
+        return f.typeCode.isEmpty ? routeText(r) : routeText(r) + Text(" · \(f.typeCode)")
+    }
+
+    /// The second line: the runway phase in a tinted capsule ahead of the route, or the usual subtitle.
+    @ViewBuilder private var subtitle: some View {
+        if let p = FlightRowText.phaseSubtitle(f, phase: phase, options: o) {
+            HStack(spacing: 5) {
+                PhaseTag(text: p.tag, caution: phase?.isCaution == true)
+                if let r = FlightRowText.routeParts(f) { routeText(r) } else if !p.rest.isEmpty { Text(p.rest) }
+            }
+        } else {
+            plainSubtitle()
+        }
     }
 
     var body: some View {
@@ -22,8 +41,19 @@ struct FlightRow: View {
             FlightBadge(f: f, size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
-                    Text(f.displayNumber).font(.headline).lineLimit(1)
-                    if let s = f.situation { SituationChip(situation: s) } else if firstSighting { FirstSightingChip() }
+                    // The identifier never truncates for a chip: chips shrink to an icon first.
+                    Text(f.displayNumber).font(.headline).lineLimit(1).layoutPriority(2)
+                    if let s = f.situation {
+                        ViewThatFits(in: .horizontal) {
+                            SituationChip(situation: s)
+                            SituationChip(situation: s, compact: true)
+                        }
+                    } else if firstSighting {
+                        ViewThatFits(in: .horizontal) {
+                            FirstSightingChip()
+                            FirstSightingChip(compact: true)
+                        }
+                    }
                 }
                 subtitle
                     .font(.subheadline)
@@ -51,7 +81,7 @@ struct FlightRow: View {
         .accessibilityLabel(FlightRowText.accessibilityLabel(f))
         .accessibilityValue([FlightRowText.accessibilityValue(f, units: o.units), phase?.tag(o), firstSighting ? "first sighting of this type" : nil]
             .compactMap { $0 }.joined(separator: ", "))
-        .accessibilityAction(named: "Open Details") { FlightDetail.show(hex: f.id, snapshot: f) }
+        .accessibilityAction(named: "Open Details") { openDetail(f) }
     }
 }
 
@@ -79,9 +109,11 @@ struct ClimbGlyph: View {
 /// The row's accessibility label already speaks it.
 struct SituationChip: View {
     let situation: FlightSituation
+    /// Just the symbol, when the row is short of room.
+    var compact = false
     var body: some View {
         Label(situation.tag, systemImage: situation.symbol)
-            .labelStyle(.titleAndIcon)
+            .labelStyle(compact ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon))
             .font(.caption2.weight(.bold))
             .lineLimit(1)
             .foregroundStyle(.white)
@@ -96,8 +128,12 @@ struct SituationChip: View {
 
 /// "First sighting": a type the spotting log had never seen. The row's accessibility value speaks it.
 struct FirstSightingChip: View {
+    /// Just a star, when the row is short of room.
+    var compact = false
     var body: some View {
-        Text("First sighting")
+        Group {
+            if compact { Image(systemName: "star.fill") } else { Text("First sighting") }
+        }
             .font(.caption2.weight(.bold))
             .lineLimit(1)
             .foregroundStyle(Color.accentColor)
@@ -108,6 +144,32 @@ struct FirstSightingChip: View {
             .help("The first time your logbook has seen this aircraft type")
             .accessibilityHidden(true)
     }
+}
+
+/// A runway phase in a list row ("Final 28C · 6 nm"): a tinted capsule that stays legible on
+/// glass and in Dark Mode, orange for go-arounds and other cautions.
+struct PhaseTag: View {
+    let text: String
+    let caution: Bool
+
+    var body: some View {
+        let tint = caution ? Color.orange : Color.blue
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(tint.opacity(0.18)))
+            .overlay(Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.5))
+            .fixedSize()
+    }
+}
+
+/// Type-erased label style, so a chip can switch between title-and-icon and icon-only.
+struct AnyLabelStyle: LabelStyle {
+    private let make: (Configuration) -> AnyView
+    init<S: LabelStyle>(_ style: S) { make = { AnyView(style.makeBody(configuration: $0)) } }
+    func makeBody(configuration: Configuration) -> some View { make(configuration) }
 }
 
 /// The airline logo, or a neutral disc with the aircraft's class symbol, always the same size so
@@ -166,6 +228,16 @@ struct AircraftMarker: View {
 
     private static let labelHeight: CGFloat = 14
     private var halo: Color { Color.platformBackground }
+
+    /// Whether `a` and `b` draw the same marker (help text and VoiceOver included): a moved
+    /// position alone doesn't count, since the map places the annotation.
+    static func drawsSame(_ a: Flight, _ b: Flight) -> Bool {
+        a.id == b.id && a.typeCode == b.typeCode && a.callsign == b.callsign && a.reg == b.reg
+            && a.track.map { Int($0.rounded()) } == b.track.map { Int($0.rounded()) }
+            && a.altitude / 100 == b.altitude / 100 && Int(a.distance) == Int(b.distance)
+            && a.route == b.route && a.pathSituation == b.pathSituation && a.squawk == b.squawk
+            && a.aircraft == b.aircraft && ClimbState(verticalRate: a.verticalRate) == ClimbState(verticalRate: b.verticalRate)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -246,6 +318,8 @@ struct MapStatusBanner: View {
     let feed: RadarFeedState
     let hasFlights: Bool
     let radius: String
+    /// "Updated 3 min ago" or "Feeds resting until 18:40", for the stale state.
+    var staleNote: String? = nil
 
     var body: some View {
         Group {
@@ -260,6 +334,11 @@ struct MapStatusBanner: View {
                       systemImage: "wifi.exclamationmark")
             case .empty:
                 Label("No aircraft within \(radius) right now", systemImage: "airplane")
+            case .stale:
+                // Short enough for one line on a phone; the list header says positions are estimated.
+                Label(staleNote ?? "Not updating", systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
             default:
                 EmptyView()
             }

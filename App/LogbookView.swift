@@ -179,7 +179,8 @@ struct LogbookRow: View {
             LogBadge(entry: entry, size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.displayName).font(.headline).lineLimit(1)
-                Text([entry.typeCode, entry.operatorName].filter { !$0.isEmpty }.joined(separator: " · "))
+                // Never a blank line: without type or operator, the last callsign or "Type unknown".
+                Text(entry.secondLine)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

@@ -40,6 +40,9 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     /// Set while the app is in the background on iOS: the widget pump stops fetching until it's back.
     var isPaused = false
+    /// Whether `start()` may ask for location access by itself. The iPhone turns this off so the
+    /// welcome screen (or "Use Current Location") owns the first prompt.
+    var asksForLocationAtStart = true
 
     private let locationManager = CLLocationManager()
     private var timers: [Timer] = []
@@ -357,6 +360,10 @@ final class LiveStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             if locationStatus == Self.deniedMessage || locationStatus == Self.findingMessage { locationStatus = "" }
         case .requestPermission:
             stopTracking()
+            // Hosts that turn off `asksForLocationAtStart` (the iPhone, whose welcome screen owns
+            // the first prompt) ask only once the user chose "Use Current Location", not on launch,
+            // scene activation or the authorization callback CoreLocation sends at start.
+            guard asksForLocationAtStart || locationMode.awaitingRequestedFix else { return }
             locationManager.requestWhenInUseAuthorization()
         case .denied:
             stopTracking()

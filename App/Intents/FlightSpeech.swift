@@ -20,7 +20,7 @@ enum FlightSpeech {
             return "\(airline) \(number)"
         }
         if !f.callsign.isEmpty { return f.callsign }
-        return f.reg
+        return f.registration ?? f.id.uppercased()
     }
 
     /// "Delta Air Lines" → "Delta", "United Airlines" → "United"; other names are kept whole
@@ -49,8 +49,7 @@ enum FlightSpeech {
     /// "a Bell 407 helicopter", "a helicopter", or nil when nothing is known.
     static func aircraftPhrase(of f: Flight) -> String? {
         let rotorcraft = !f.typeCode.isEmpty && AircraftClass(typeCode: f.typeCode) == .rotorcraft
-        var type = f.aircraft?.model.map(simplifiedModel) ?? ""
-        if type.isEmpty { type = f.typeCode }
+        var type = simplifiedModel(f.modelName)
         if rotorcraft, !type.lowercased().contains("helicopter") {
             type = type.isEmpty ? "helicopter" : "\(type) helicopter"
         }

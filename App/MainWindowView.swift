@@ -24,7 +24,7 @@ struct MainWindowView: View {
                     LogbookList(model: radar.logbook)
                 } else {
                     FlightList(radar: radar,
-                               flights: FlightListFilter.apply(radar.flights, query: radar.query, sort: radar.sort),
+                               flights: radar.listFlights,
                                total: radar.flights.count,
                                feed: radar.feed,
                                radius: store.settings.radius,
@@ -68,10 +68,14 @@ struct MainWindowView: View {
                     .transition(.opacity)
             } else if let detail = radar.detail {
                 FlightDetailView(model: detail, startDistance: radar.detailDistance ?? radar.mapDistance,
-                                 onDistanceChange: { [radar] in radar.detailDistance = $0 })
+                                 onDistanceChange: { [radar] in radar.detailDistance = $0 },
+                                 zoomRequests: radar.mapZoom.eraseToAnyPublisher())
                     .id(detail.hex)
                     .environment(\.openFlightDetail) { [radar] f in
                         withAnimation(MainWindowController.motion) { radar.showDetail(hex: f.id, snapshot: f) }
+                    }
+                    .environment(\.closeFlightDetail) { [radar] in
+                        withAnimation(MainWindowController.motion) { radar.closeDetail() }
                     }
                     .transition(.opacity)
             } else {
@@ -119,6 +123,9 @@ struct MainWindowView: View {
         case .noLocation: return "No location set"
         case .offline: return radar.flights.isEmpty ? "Offline" : "Offline · \(count(radar.flights.count)) last seen"
         case .empty, .live: return "\(count(radar.flights.count)) within \(radius)"
+        case .stale:
+            let note = radar.staleNote() ?? "Not updating"
+            return "\(count(radar.flights.count)) within \(radius) · \(note)"
         }
     }
 
@@ -203,17 +210,31 @@ private struct FlightList: View {
     let hasLocation: Bool
     let locationStatus: String
     @ObservedObject private var log = SpottingLogStore.shared
+    @ObservedObject private var alerts = SpotterAlerts.shared
     @Environment(\.displayOptions) private var o
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Rows currently drawn by the list (roughly the visible ones), so selecting a plane on the
+    /// map only scrolls when its row is off screen.
+    @State private var onScreen: Set<Flight.ID> = []
 
     var body: some View {
         ScrollViewReader { proxy in
             List(selection: selection) {
+                if alerts.showsOptInCard, !flights.isEmpty {
+                    // "Want alerts like this?": only its Turn On button asks for notification permission.
+                    AlertOptInCard()
+                        .selectionDisabled()
+                        .listRowSeparator(.hidden)
+                        .padding(.vertical, 4)
+                }
                 if !flights.isEmpty {
                     Section {
-                        ForEach(flights) {
-                            FlightRow(f: $0, phase: radar.runwayPhases[$0.id],
-                                      firstSighting: log.firstTypeSightings.contains($0.id)).tag($0.id)
+                        ForEach(flights) { f in
+                            FlightRow(f: f, phase: radar.runwayPhases[f.id],
+                                      firstSighting: log.firstTypeSightings.contains(f.id))
+                                .tag(f.id)
+                                .onAppear { onScreen.insert(f.id) }
+                                .onDisappear { onScreen.remove(f.id) }
                         }
                     } header: {
                         header
@@ -231,9 +252,14 @@ private struct FlightList: View {
                 return .handled
             }
             .onChange(of: radar.selection) { _, id in
-                guard let id else { return }
-                withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(id) }
+                // A row clicked in the list is already in view; one picked on the map may not be.
+                guard let id, !onScreen.contains(id) else { return }
+                withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(id, anchor: .center) }
             }
+            // Rows hold still while the pointer is over the list; the newest order applies on leaving.
+            .onHover { radar.holdListOrder($0) }
+            .onDisappear { radar.holdListOrder(false) }
+            .environment(\.openFlightDetail) { [radar] f in radar.open(f) }
             .overlay { emptyState }
         }
     }
@@ -308,7 +334,7 @@ private struct FlightList: View {
                         Button("Include Private & GA") { radar.store.settings.includeGA = true }
                     }
                 }
-            case .loading, .live, .noLocation:
+            case .loading, .live, .stale, .noLocation:
                 VStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Looking for aircraft…").font(.callout).foregroundStyle(.secondary)
@@ -365,9 +391,9 @@ private struct FlightMenu: View {
         Button("Open Details") { radar.open(f) }
         Button("Open in New Window") { FlightDetail.showInNewWindow(hex: f.id, snapshot: f) }
         Divider()
-        Button("Copy Flight Number") { copy(f.displayNumber) }
-        if !f.callsign.isEmpty && f.callsign != f.displayNumber { Button("Copy Callsign") { copy(f.callsign) } }
-        if !f.reg.isEmpty { Button("Copy Registration") { copy(f.reg) } }
+        if let number = f.secondaryNumber { Button("Copy Flight Number") { copy(number) } }
+        if !f.callsign.isEmpty { Button("Copy Callsign") { copy(f.callsign) } }
+        if let reg = f.registration { Button("Copy Registration") { copy(reg) } }
         Button("Copy ICAO Hex") { copy(f.id.uppercased()) }
     }
 
@@ -456,7 +482,7 @@ private struct RadarMap: View {
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             region = context.region
-            radar.mapRegion = context.region
+            radar.mapRegionChanged(context.region)
             radar.mapDistance = context.camera.distance
             relabel()
         }
@@ -470,7 +496,7 @@ private struct RadarMap: View {
         .overlay(alignment: .topLeading) {
             if observer != nil { recenterButton.padding(10) }
         }
-        .overlay(alignment: .top) { MapStatusBanner(feed: radar.feed, hasFlights: !radar.flights.isEmpty, radius: o.radius(radiusNM)).padding(.top, 10) }
+        .overlay(alignment: .top) { MapStatusBanner(feed: radar.feed, hasFlights: !radar.flights.isEmpty, radius: o.radius(radiusNM), staleNote: radar.staleNote()).padding(.top, 10) }
         .overlay {
             if observer == nil { NoLocationCard(store: radar.store, status: locationStatus) }
         }
@@ -487,7 +513,14 @@ private struct RadarMap: View {
             }
         }
         .onChange(of: radar.recenterRequests) { frameRadius() }
-        .onChange(of: radar.flights) { relabel() }
+        .onReceive(radar.mapZoom) { factor in
+            guard let r = region else { return }
+            let span = MKCoordinateSpan(latitudeDelta: min(150, r.span.latitudeDelta * factor),
+                                        longitudeDelta: min(300, r.span.longitudeDelta * factor))
+            withAnimation(motion) { camera = .region(MKCoordinateRegion(center: r.center, span: span)) }
+        }
+        // Labels are laid out again on new data or when the camera stops, not on every tick.
+        .onChange(of: radar.fetchRevision) { relabel() }
         .onChange(of: radar.selection) { _, id in
             relabel()
             reveal(id)
@@ -505,19 +538,15 @@ private struct RadarMap: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
-        .help("Center on your location (⌘L)")
+        .help("Center on your location (⇧⌘L)")
         .accessibilityLabel("Center on your location")
     }
 
     private func aircraft(_ f: Flight, selected: Bool) -> some MapContent {
         Annotation(f.displayNumber, coordinate: coordinate(f.geoPoint), anchor: .center) {
-            AircraftMarker(f: f, selected: selected, showsLabel: selected || labelled.contains(f.id) || hovered == f.id)
-                .onTapGesture { radar.open(f) }
-                .onHover { inside in
-                    if inside { hovered = f.id } else if hovered == f.id { hovered = nil }
-                }
-                .contextMenu { FlightMenu(f: f, radar: radar) }
-                .accessibilityAction { radar.open(f) }
+            RadarAnnotation(f: f, selected: selected, showsLabel: selected || labelled.contains(f.id) || hovered == f.id,
+                            radar: radar, hovered: $hovered)
+                .equatable()
         }
         .annotationTitles(.hidden)
     }
@@ -567,6 +596,31 @@ private struct RadarMap: View {
     }
 }
 
+/// One aircraft's map marker with its click, hover and context menu. Equatable on what it draws,
+/// so a dead-reckoning tick that only moves the annotation doesn't rebuild the view inside it.
+private struct RadarAnnotation: View, Equatable {
+    let f: Flight
+    let selected: Bool
+    let showsLabel: Bool
+    let radar: RadarModel
+    @Binding var hovered: String?
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.selected == b.selected && a.showsLabel == b.showsLabel && AircraftMarker.drawsSame(a.f, b.f)
+    }
+
+    var body: some View {
+        let id = f.id
+        AircraftMarker(f: f, selected: selected, showsLabel: showsLabel)
+            .onTapGesture { [radar] in radar.open(radar.flights.first { $0.id == id } ?? f) }
+            .onHover { inside in
+                if inside { hovered = id } else if hovered == id { hovered = nil }
+            }
+            .contextMenu { FlightMenu(f: radar.flights.first { $0.id == id } ?? f, radar: radar) }
+            .accessibilityAction { [radar] in radar.open(radar.flights.first { $0.id == id } ?? f) }
+    }
+}
+
 /// Shown over the map until a location is set.
 private struct NoLocationCard: View {
     let store: LiveStore
@@ -601,17 +655,17 @@ private struct SidebarFooter: View {
         VStack(spacing: 0) {
             Divider()
             HStack {
+                // Leaving Settings is the toolbar's Back (⌘[), like the Logbook and a flight; one way out, not two.
                 Button {
-                    withAnimation(MainWindowController.motion) {
-                        if inSettings { radar.closeSettings() } else { radar.showSettings(radar.lastSettingsTab) }
-                    }
+                    withAnimation(MainWindowController.motion) { radar.showSettings(radar.lastSettingsTab) }
                 } label: {
-                    Label(inSettings ? "Done" : "Settings", systemImage: inSettings ? "checkmark.circle" : "gearshape")
+                    Label("Settings", systemImage: inSettings ? "gearshape.fill" : "gearshape")
                         .labelStyle(.titleAndIcon)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .help(inSettings ? (radar.showsLogbook ? "Back to the logbook" : "Back to the radar") : "Settings (⌘,)")
+                .disabled(inSettings)
+                .help("Settings (⌘,)")
                 Spacer()
                 Button {
                     withAnimation(MainWindowController.motion) {

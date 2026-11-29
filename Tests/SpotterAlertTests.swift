@@ -288,7 +288,7 @@ final class SpotterAlertTests: XCTestCase {
         XCTAssertEqual(far.subtitle(display: o), "Close approach")
         let mayday = SpotterAlert(flight: flight(type: "B738", dist: 0.6), rule: .emergency, label: "Emergency · squawk 7700", entry: nil)
         XCTAssertEqual(mayday.title(display: o), "Emergency · squawk 7700", "emergencies lead with the squawk")
-        XCTAssertEqual(mayday.subtitle(display: o), "B738 · overhead")
+        XCTAssertEqual(mayday.subtitle(display: o), "Boeing 737-800 · overhead")
         // The aircraft lookup's model beats the bare type code.
         var named = flight(type: "A21N", dist: 5.5)
         named.aircraft = AircraftInfo(model: "Airbus A321neo", owner: nil)

@@ -141,9 +141,8 @@ struct DisplayOptions: Codable, Equatable {
         metric ? unit(Int(Double(ft) * 0.3048).formatted(), "M", "m") : unit(ft.formatted(), "FT", "ft")
     }
     func speed(_ kt: Double) -> String { metric ? unit("\(Int(kt * 1.852))", "KMH", "km/h") : unit("\(Int(kt))", "KT", "kt") }
-    func distance(_ nm: Double) -> String {
-        metric ? unit(String(format: "%.1f", nm * 1.852), "KM", "km") : unit(String(format: "%.1f", nm), "NM", "nm")
-    }
+    /// One decimal under 10, whole grouped numbers above ("3.7 nm", "3,603 nm"; see `MeasureFormat.distance`).
+    func distance(_ nm: Double) -> String { MeasureFormat.distance(nm, self) }
     func radius(_ nm: Int) -> String {
         metric ? unit("\(Int((Double(nm) * 1.852).rounded()))", "KM", "km") : unit("\(nm)", "NM", "nm")
     }

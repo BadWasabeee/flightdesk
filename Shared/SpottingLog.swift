@@ -38,6 +38,14 @@ struct LogEntry: Codable, Equatable, Identifiable {
     var displayOperator: String { operatorName.isEmpty ? "Unknown operator" : operatorName }
     /// The registration, else the hex.
     var displayName: String { registration.isEmpty ? hex.uppercased() : registration }
+    /// A logbook row's second line: type and operator, else the last callsign, else "Type unknown"
+    /// (never blank).
+    var secondLine: String {
+        let known = [typeCode, operatorName].filter { !$0.isEmpty }
+        if !known.isEmpty { return known.joined(separator: " · ") }
+        if let cs = callsigns.last, !cs.isEmpty, cs != displayName { return cs }
+        return "Type unknown"
+    }
 }
 
 /// Which part of the log to show.
@@ -87,8 +95,18 @@ struct LogStats: Equatable {
     var types = 0
     var airlines = 0
     var today = 0
-    /// Types seen on exactly one airframe, most recently seen first.
+    /// Types seen on exactly one airframe, most recently seen first. Empty until the log is big
+    /// or old enough for "seen once" to mean something (see `showsRarest`).
     var rarestTypes: [String] = []
+
+    /// "Rarest" needs this much history, or more than `rarestMinimumAircraft` airframes: on day
+    /// one nearly every type has been seen once.
+    static let rarestMinimumHistory: TimeInterval = 3 * 86_400
+    static let rarestMinimumAircraft = 200
+
+    static func showsRarest(aircraft: Int, history: TimeInterval) -> Bool {
+        aircraft > rarestMinimumAircraft || history >= rarestMinimumHistory
+    }
 }
 
 /// The log itself: a value type with O(1) work per observed flight.
@@ -181,7 +199,9 @@ struct SpottingLog: Equatable {
         var s = LogStats(aircraft: entries.count)
         var typeCounts: [String: (count: Int, last: Date)] = [:]
         var airlines = Set<String>()
+        var oldest = now
         for e in entries.values {
+            oldest = min(oldest, e.firstSeen)
             if e.lastSeen >= startOfDay { s.today += 1 }
             if let a = e.airlineICAO ?? e.airlineIATA { airlines.insert(a) }
             guard !e.typeCode.isEmpty else { continue }
@@ -190,6 +210,7 @@ struct SpottingLog: Equatable {
         }
         s.types = typeCounts.count
         s.airlines = airlines.count
+        guard LogStats.showsRarest(aircraft: entries.count, history: now.timeIntervalSince(oldest)) else { return s }
         s.rarestTypes = typeCounts.filter { $0.value.count == 1 }
             .sorted { $0.value.last != $1.value.last ? $0.value.last > $1.value.last : $0.key < $1.key }
             .map(\.key)

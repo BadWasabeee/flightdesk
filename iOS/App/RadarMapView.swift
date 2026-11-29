@@ -38,7 +38,7 @@ struct RadarMapView: View {
                 .ignoresSafeArea()
             // Overlays stay inside the safe area (clear of the clock and Dynamic Island).
             VStack {
-                MapStatusBanner(feed: radar.feed, hasFlights: !radar.flights.isEmpty, radius: o.radius(radiusNM))
+                MapStatusBanner(feed: radar.feed, hasFlights: !radar.flights.isEmpty, radius: o.radius(radiusNM), staleNote: radar.staleNote())
                     .padding(.top, 4)
                 Spacer()
             }
@@ -68,7 +68,7 @@ struct RadarMapView: View {
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             region = context.region
-            radar.mapRegion = context.region
+            radar.mapRegionChanged(context.region)
             relabel()
         }
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
@@ -88,7 +88,8 @@ struct RadarMapView: View {
                 frameNearby(animated: radar.mapRegion != nil)
             }
         }
-        .onChange(of: radar.flights) { relabel() }
+        // Labels are laid out again on new data or when the camera stops, not on every tick.
+        .onChange(of: radar.fetchRevision) { relabel() }
         .onChange(of: radar.selection) { _, id in
             relabel()
             reveal(id)
@@ -229,12 +230,17 @@ struct RadarMapView: View {
         move(region(v), animated: animated)
     }
 
-    /// The aircraft about 60 nm across, in the middle of the uncovered map.
+    /// The aircraft about 60 nm across (or closer, if the map already is: centring never zooms
+    /// out), in the middle of the uncovered map.
     private func frameAircraft() {
         guard let f = detail?.flight ?? radar.selected else { return }
         var v = MapReveal.Viewport(center: f.geoPoint, latitudeDelta: 1, longitudeDelta: 1 / max(0.2, cos(f.lat * .pi / 180)),
                                    obscuredBottom: obscured)
         v.latitudeDelta /= v.visibleFraction
+        if let current = region?.span.latitudeDelta, current < v.latitudeDelta {
+            v.longitudeDelta *= current / v.latitudeDelta
+            v.latitudeDelta = current
+        }
         v.center = GeoPoint(lat: f.lat - MapReveal.offset(v), lon: f.lon)
         move(region(v))
     }

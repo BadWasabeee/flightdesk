@@ -92,6 +92,8 @@ struct FlightDeskApp: App {
         }
         let source = CadenceSource()
         radar.cadence = { source.interval() }
+        // The welcome screen (or the list's "Use Current Location") asks for location access, never launch.
+        store.asksForLocationAtStart = false
         if start { store.start() }
     }
 }

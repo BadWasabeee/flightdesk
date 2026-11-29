@@ -80,7 +80,8 @@ final class FlightDetailTests: XCTestCase {
         """))
         XCTAssertTrue(r.onGround)
         XCTAssertEqual(r.flight.altitude, 0)
-        XCTAssertEqual(r.flight.reg, "ABC123")
+        XCTAssertEqual(r.flight.reg, "")          // no registration in the feed: never the hex
+        XCTAssertNil(r.flight.registration)
         XCTAssertNil(r.squawk)
         XCTAssertEqual(r.positionTime, Date(timeIntervalSince1970: 880))
     }

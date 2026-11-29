@@ -47,7 +47,7 @@ struct FlightEntity: AppEntity, Identifiable {
         id = f.id.lowercased()
         title = f.displayNumber
         var parts: [String] = []
-        let model = f.aircraft?.model.map(FlightSpeech.simplifiedModel) ?? f.typeCode
+        let model = f.modelName
         if !model.isEmpty { parts.append(model) }
         if let r = f.route, let to = f.destination { parts.append("\(r.from.code) → \(to.code)") }
         if let s = f.situation { parts.append(s.title) }
@@ -59,8 +59,8 @@ struct FlightEntity: AppEntity, Identifiable {
         // The scheduled operator only: for private aircraft `airlineName` falls back to the
         // registered owner, which isn't an airline.
         airline = f.route?.airline
-        registration = f.reg
-        type = f.aircraft?.model ?? f.typeCode
+        registration = f.registration ?? ""
+        type = f.modelName
         typeCode = f.typeCode
         origin = f.route.map { Self.place($0.from) }
         destination = f.destination.map(Self.place)

@@ -45,6 +45,14 @@ enum MainMenu {
 
         let view = submenu(of: main, "View")
         view.addItem(item("Back", #selector(MainWindowController.goBack(_:)), "[", target: window))
+        view.addItem(item("Logbook", #selector(MainWindowController.toggleLogbook(_:)), "l", target: window))
+        view.addItem(.separator())
+        let up = String(UnicodeScalar(UInt16(NSUpArrowFunctionKey))!), down = String(UnicodeScalar(UInt16(NSDownArrowFunctionKey))!)
+        view.addItem(item("Previous Flight", #selector(MainWindowController.previousFlight(_:)), up, [.option], target: window))
+        view.addItem(item("Next Flight", #selector(MainWindowController.nextFlight(_:)), down, [.option], target: window))
+        view.addItem(.separator())
+        view.addItem(item("Zoom In", #selector(MainWindowController.zoomMapIn(_:)), "+", target: window))
+        view.addItem(item("Zoom Out", #selector(MainWindowController.zoomMapOut(_:)), "-", target: window))
         view.addItem(.separator())
         let sortBy = NSMenu(title: "Sort By")
         for (i, sort) in FlightSort.allCases.enumerated() {
@@ -55,7 +63,7 @@ enum MainMenu {
         view.addItem(withTitle: "Sort By", action: nil, keyEquivalent: "").submenu = sortBy
         view.addItem(item("Airlines Only", #selector(MainWindowController.toggleAirlinesOnly(_:)), target: window))
         view.addItem(.separator())
-        view.addItem(item("Center on My Location", #selector(MainWindowController.recenter(_:)), "l", target: window))
+        view.addItem(item("Center on My Location", #selector(MainWindowController.recenter(_:)), "l", [.command, .shift], target: window))
         view.addItem(item("Refresh", #selector(MainWindowController.refresh(_:)), "r", target: window))
         view.addItem(.separator())
         view.addItem(item("Hide Sidebar", #selector(MainWindowController.toggleFlightList(_:)), "s", [.command, .control], target: window))

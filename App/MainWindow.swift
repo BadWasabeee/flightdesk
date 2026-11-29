@@ -24,6 +24,8 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
+    /// Some of the window is on screen (not minimised, hidden or fully covered).
+    var isOnScreen: Bool { window?.occlusionState.contains(.visible) ?? false }
 
     @objc func showWindow(_ sender: Any?) {
         if window == nil { makeWindow() }
@@ -45,8 +47,16 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
         guard let radar else { return }
         withAnimation(Self.motion) {
             radar.closeSettings()
+            radar.closeLogbook()
             radar.closeDetail()
         }
+    }
+
+    /// Opens the main window on the Logbook (⌘L, flightdesk://logbook).
+    func showLogbook() {
+        showWindow(nil)
+        guard let radar else { return }
+        withAnimation(Self.motion) { radar.showLogbook() }
     }
 
     /// Opens the main window on Settings at `tab`, or at the tab last shown.
@@ -128,7 +138,32 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
     /// View › Airlines Only.
     @objc func toggleAirlinesOnly(_ sender: Any?) { store.settings.includeGA.toggle() }
 
-    /// View › Center on My Location (⌘L).
+    /// View › Logbook (⌘L): toggles between the Logbook and the radar.
+    @objc func toggleLogbook(_ sender: Any?) {
+        guard let radar else { showLogbook(); return }
+        if radar.showsLogbook && radar.settingsTab == nil {
+            withAnimation(Self.motion) { radar.closeLogbook() }
+        } else {
+            showLogbook()
+        }
+    }
+
+    /// View › Previous Flight (⌥↑) / Next Flight (⌥↓): the detail moves through the list's order.
+    @objc func previousFlight(_ sender: Any?) { stepFlight(by: -1) }
+    @objc func nextFlight(_ sender: Any?) { stepFlight(by: 1) }
+
+    private func stepFlight(by step: Int) {
+        guard let radar, let hex = radar.detail?.hex else { return }
+        let list = radar.listFlights
+        guard let f = RadarModel.neighbour(of: hex, in: list.map(\.id), step: step).flatMap({ id in list.first { $0.id == id } }) else { return }
+        radar.open(f)
+    }
+
+    /// View › Zoom In (⌘+) / Zoom Out (⌘−): the map on screen (radar or detail).
+    @objc func zoomMapIn(_ sender: Any?) { radar?.zoomMap(by: 0.5) }
+    @objc func zoomMapOut(_ sender: Any?) { radar?.zoomMap(by: 2) }
+
+    /// View › Center on My Location (⇧⌘L).
     @objc func recenter(_ sender: Any?) {
         guard let radar else { return }
         withAnimation(Self.motion) {
@@ -161,6 +196,13 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
             return true
         case #selector(recenter(_:)):
             return key && Shared.location != nil
+        case #selector(toggleLogbook(_:)):
+            item.state = radar?.showsLogbook == true && radar?.settingsTab == nil ? .on : .off
+            return true
+        case #selector(previousFlight(_:)), #selector(nextFlight(_:)):
+            return key && radar?.detail != nil && radar?.settingsTab == nil && radar?.showsLogbook == false
+        case #selector(zoomMapIn(_:)), #selector(zoomMapOut(_:)):
+            return key && radar?.settingsTab == nil && radar?.showsLogbook == false
         default:
             return true
         }

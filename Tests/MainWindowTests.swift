@@ -149,7 +149,7 @@ final class MainWindowTests: XCTestCase {
         XCTAssertNil(f.situation)
         f.squawk = "7600"
         XCTAssertEqual(f.situation, .radioFailure)
-        XCTAssertEqual(FlightRowText.accessibilityLabel(f), "\(f.displayNumber), \(f.typeCode), Radio failure, squawking 7600")
+        XCTAssertEqual(FlightRowText.accessibilityLabel(f), "\(f.displayNumber), \(f.modelName), Radio failure, squawking 7600")
         f.squawk = "1200"
         XCTAssertNil(f.situation)
     }
@@ -157,7 +157,7 @@ final class MainWindowTests: XCTestCase {
     func testAccessibilityTextSpellsOutUnits() {
         var f = flight("a", callsign: "DAL100", type: "A321", alt: 12_000, dst: 4.25)
         f.bearing = 135
-        XCTAssertEqual(FlightRowText.accessibilityLabel(f), "DAL100, A321")
+        XCTAssertEqual(FlightRowText.accessibilityLabel(f), "DAL100, Airbus A321")
         let value = FlightRowText.accessibilityValue(f, units: .imperial)
         XCTAssertTrue(value.hasPrefix("12,000 feet"), value)
         XCTAssertTrue(value.hasSuffix("nautical miles southeast"), value)

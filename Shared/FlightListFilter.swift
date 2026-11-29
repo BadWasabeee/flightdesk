@@ -71,7 +71,7 @@ enum FlightListFilter {
 
     private static func searchableFields(of f: Flight) -> [String] {
         var fields = [f.callsign, f.reg, f.typeCode, f.airlineName, f.id]
-        fields += [f.route?.flightNo, f.airlineCode, f.aircraft?.model, f.route?.from.code, f.route?.from.city,
+        fields += [f.route?.flightNo, f.airlineCode, f.aircraft?.model, f.modelName, f.route?.from.code, f.route?.from.city,
                    f.route?.to.code, f.route?.to.city, f.squawk].compactMap { $0 }
         return fields.filter { !$0.isEmpty }
     }
@@ -99,6 +99,21 @@ enum FlightRowText {
         return [lead, f.typeCode].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// A row's route: origin, the scheduled destination being replaced (while diverting or
+    /// landing elsewhere, shown struck through) and where the aircraft is going. Nil without a route.
+    struct RouteParts: Equatable {
+        var from: String
+        var replaced: String?
+        var to: String
+    }
+
+    static func routeParts(_ f: Flight) -> RouteParts? {
+        guard let r = f.route else { return nil }
+        let to = f.destination?.code ?? r.to.code
+        let replaced = f.pathSituation?.newDestination != nil && to != r.to.code && !r.to.code.isEmpty ? r.to.code : nil
+        return RouteParts(from: r.from.code, replaced: replaced, to: to)
+    }
+
     /// Second line of a list row for a flight with a runway phase: the compact phase ("Final 28C ·
     /// 6 nm") and what's left room for (the route, else the type, else the airline). Nil without a tag.
     static func phaseSubtitle(_ f: Flight, phase: RunwayPhase?, options: DisplayOptions) -> (tag: String, rest: String)? {
@@ -124,7 +139,7 @@ enum FlightRowText {
         var parts = [f.displayNumber]
         if let r = f.route { parts.append("\(r.from.code) to \(r.to.code)") }
         if !f.airlineName.isEmpty { parts.append(f.airlineName) }
-        if let model = f.aircraft?.model, !model.isEmpty { parts.append(model) } else if !f.typeCode.isEmpty { parts.append(f.typeCode) }
+        if !f.modelName.isEmpty { parts.append(f.modelName) }
         if let s = f.situation { parts.append(s.spoken) }
         return parts.joined(separator: ", ")
     }
@@ -230,5 +245,48 @@ enum MapLabelLayout {
             result.insert(item.id)
         }
         return result
+    }
+}
+
+// MARK: - Stable list order
+
+/// The order a live list shows its rows in. It changes only when told to (a fetch, a new sort),
+/// not on every dead-reckoned tick, and is held while the user is pointing at or scrolling the
+/// list: the newest order waits and applies when the hold ends.
+struct ListOrder: Equatable {
+    /// Flight IDs in display order.
+    private(set) var ids: [String] = []
+    /// True while the order is held.
+    private(set) var isHeld = false
+    /// An order that arrived while held.
+    private(set) var pending: [String]?
+
+    /// Takes `sorted` as the new order, or keeps it for later while held (unless `force`, for a
+    /// sort the user just picked).
+    mutating func update(_ sorted: [String], force: Bool = false) {
+        if isHeld && !force {
+            pending = sorted
+        } else {
+            ids = sorted
+            pending = nil
+        }
+    }
+
+    /// Holds or releases the order; releasing applies any order that arrived meanwhile.
+    mutating func setHeld(_ held: Bool) {
+        isHeld = held
+        if !held, let p = pending {
+            ids = p
+            pending = nil
+        }
+    }
+
+    /// `flights` in this order. Flights the order doesn't know yet (new since the last fetch)
+    /// follow, in the order given; flights no longer present are skipped.
+    func apply(_ flights: [Flight]) -> [Flight] {
+        guard !ids.isEmpty else { return flights }
+        let rank = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        let known = flights.filter { rank[$0.id] != nil }.sorted { rank[$0.id]! < rank[$1.id]! }
+        return known + flights.filter { rank[$0.id] == nil }
     }
 }

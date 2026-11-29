@@ -81,7 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         store.wantsLive = { [weak self] in
             guard let self else { return false }
             // The main window covers Settings, whose Display preview shows the live board.
-            return self.panel.isVisible || self.mainWindow.isVisible
+            // Occlusion, not `isVisible`: a minimised, hidden or covered window doesn't need live data.
+            return self.panel.occlusionState.contains(.visible) || self.mainWindow.isOnScreen
         }
         applyPanelSettings()
         installSpotterAlerts()
@@ -130,8 +131,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: Deep links
 
-    /// `flightdesk://flight/<hex>` from the widget opens that aircraft's detail window.
+    /// `flightdesk://` links, routed through `AppLink`: flight/<hex> (widgets, alerts) opens that
+    /// aircraft's detail, settings/<tab> a Settings tab, radar the live map and logbook the log.
     func application(_ application: NSApplication, open urls: [URL]) {
+        for link in urls.compactMap(AppLink.init(url:)) {
+            switch link {
+            case .radar: performIntent { $0.mainWindow.showRadar() }
+            case .logbook: performIntent { $0.mainWindow.showLogbook() }
+            case .flight, .settings: break   // handled below
+            }
+        }
         // flightdesk://settings/<general|display|widget|alerts|sources> opens that Settings tab in the main window.
         if let tab = urls.lazy.compactMap(SettingsTab.init(url:)).first {
             lastLinkOpen = Date()

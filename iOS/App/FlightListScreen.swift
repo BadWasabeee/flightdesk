@@ -10,7 +10,8 @@ struct FlightListScreen: View {
     @ObservedObject private var alerts = SpotterAlerts.shared
     @Environment(\.displayOptions) private var o
 
-    private var flights: [Flight] { FlightListFilter.apply(radar.flights, query: radar.query, sort: radar.sort) }
+    /// In the order of the last fetch (not re-sorted every tick), held while the list scrolls.
+    private var flights: [Flight] { radar.listFlights }
     private var hasLocation: Bool { !store.placeName.isEmpty || Shared.location != nil }
 
     var body: some View {
@@ -49,6 +50,7 @@ struct FlightListScreen: View {
             await radar.refresh()
             await store.refresh()
         }
+        .modifier(HoldOrderWhileScrolling(radar: radar))
         .overlay { emptyState(shown: shown.count) }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
@@ -82,7 +84,11 @@ struct FlightListScreen: View {
         let total = radar.flights.count
         let radius = o.radius(store.settings.radius.nm)
         let count = shown == total ? "\(total) aircraft" : "\(shown) of \(total) aircraft"
-        return radar.feed == .offline ? "\(count) · offline, positions estimated" : "\(count) within \(radius)"
+        switch radar.feed {
+        case .offline: return "\(count) · offline, positions estimated"
+        case .stale: return "\(count) · \(radar.staleNote() ?? "not updating")"
+        default: return "\(count) within \(radius)"
+        }
     }
 
     @ToolbarContentBuilder
@@ -106,8 +112,11 @@ struct FlightListScreen: View {
 
     @ViewBuilder private func menu(_ f: Flight) -> some View {
         Button("Show Details", systemImage: "info.circle") { router.showFlight(hex: f.id, snapshot: f) }
-        Button("Copy Flight Number", systemImage: "doc.on.doc") { UIPasteboard.general.string = f.displayNumber }
-        if !f.reg.isEmpty { Button("Copy Registration", systemImage: "doc.on.doc") { UIPasteboard.general.string = f.reg } }
+        if let number = f.secondaryNumber {
+            Button("Copy Flight Number", systemImage: "doc.on.doc") { UIPasteboard.general.string = number }
+        }
+        if !f.callsign.isEmpty { Button("Copy Callsign", systemImage: "doc.on.doc") { UIPasteboard.general.string = f.callsign } }
+        if let reg = f.registration { Button("Copy Registration", systemImage: "doc.on.doc") { UIPasteboard.general.string = reg } }
     }
 
     // MARK: Empty states
@@ -149,12 +158,28 @@ struct FlightListScreen: View {
                         Button("Include Private & GA") { store.settings.includeGA = true }
                     }
                 }
-            case .loading, .live, .noLocation:
+            case .loading, .live, .stale, .noLocation:
                 VStack(spacing: 8) {
                     ProgressView()
                     Text("Looking for aircraft…").font(.callout).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+}
+
+/// Holds the list order while the user scrolls (iOS 18 and later report scroll phases), so a
+/// fetch landing mid-scroll doesn't move rows under the finger.
+private struct HoldOrderWhileScrolling: ViewModifier {
+    let radar: RadarModel
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, phase in radar.holdListOrder(phase != .idle) }
+                .onDisappear { radar.holdListOrder(false) }
+        } else {
+            content
         }
     }
 }

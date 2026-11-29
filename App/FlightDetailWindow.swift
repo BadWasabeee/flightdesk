@@ -110,6 +110,9 @@ private struct FlightDetailRoot: View {
         // No `.id`: the map persists and glides to the new aircraft; the sidebar crossfades.
         FlightDetailView(model: navigator.model)
             .environment(\.openFlightDetail) { navigator.select($0) }
+            .environment(\.closeFlightDetail) { [navigator] in
+                if navigator.backStack.isEmpty { NSApp.keyWindow?.performClose(nil) } else { navigator.goBack() }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .navigation) {
                     Button(action: navigator.goBack) { Label("Back", systemImage: "chevron.backward") }
@@ -169,6 +172,12 @@ private final class FlightDetailWindowController: NSWindowController, NSWindowDe
                 window?.title = title
                 window?.subtitle = subtitle
             }
+    }
+
+    /// Polls only while some of the window is on screen (not minimised, hidden or fully covered).
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        if window.occlusionState.contains(.visible) { navigator.model.start() } else { navigator.model.stop() }
     }
 
     func windowWillClose(_ notification: Notification) {
