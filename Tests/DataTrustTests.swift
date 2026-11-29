@@ -111,7 +111,7 @@ final class DataTrustTests: XCTestCase {
         f.pathSituation = r.situation
         XCTAssertEqual(f.destination?.code, "ORD", "the landing airport is still where it's going")
         XCTAssertTrue(SpotterEngine.evaluate([f], settings: SpotterSettings(), db: nil, squawk: \.squawk).isEmpty)
-        XCTAssertEqual(MenuBarReadout.text(flights: [intoORD(2)], known: [f], display: DisplayOptions()), "UA1067 · 10 nm",
+        XCTAssertEqual(MenuBarReadout.text(flights: [intoORD(2)], known: [f], display: DisplayOptions()), "UAL1067 · 10 nm",
                        "the menu bar only notes real situations")
     }
 
