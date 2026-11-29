@@ -84,9 +84,6 @@ struct LogFilter: Equatable {
     var wideBodiesOnly = false
     var militaryOnly = false
     var query = ""
-
-    /// True when anything narrows "everything".
-    var isActive: Bool { period != .all || wideBodiesOnly || militaryOnly || !query.trimmingCharacters(in: .whitespaces).isEmpty }
 }
 
 /// Totals for the logbook header.

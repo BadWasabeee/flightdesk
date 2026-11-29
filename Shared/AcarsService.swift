@@ -150,12 +150,6 @@ struct AcarsFlight: Equatable, Sendable {
     /// `messages` split into readable and raw groups for display.
     let presentation: AcarsPresentation
 
-    /// Messages other than link maintenance (or all of them). The card uses `presentation`,
-    /// which also keeps undecoded messages back.
-    func visibleMessages(showAll: Bool) -> [AcarsMessage] {
-        showAll ? messages : messages.filter { !$0.isNoise }
-    }
-
     /// What the messages say about the route, newest first.
     var routeReports: [AcarsRouteReport] { messages.compactMap(\.routeReport) }
 }

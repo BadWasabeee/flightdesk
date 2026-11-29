@@ -1,5 +1,4 @@
 import SwiftUI
-import UserNotifications
 #if os(iOS)
 import UIKit
 #endif

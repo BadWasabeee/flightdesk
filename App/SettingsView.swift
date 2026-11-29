@@ -1,5 +1,4 @@
 import SwiftUI
-import CoreLocation
 #if os(macOS)
 import ServiceManagement
 #else

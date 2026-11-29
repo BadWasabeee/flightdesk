@@ -1,4 +1,4 @@
-// Plain-language position: runway phase, vertical state, nearest airport and next fix.
+// Plain-language position: runway phase, nearest airport and next fix.
 
 import Foundation
 
@@ -12,29 +12,17 @@ struct NextFix: Equatable, Sendable {
 struct PositionDescription: Equatable, Sendable {
     /// "Final RWY 28C at ORD · 6.0 nm · on glidepath", "Landed at ORD on RWY 28C".
     var phase: String?
-    /// "Cruising at FL370", "Descending through 6,000 ft"; nil on the ground.
-    var vertical: String?
     /// "12 nm NW of ORD", "Over ORD", "At ORD".
     var location: String?
     /// "Next waypoint PAITN · 34 nm".
     var next: String?
     /// Whether `phase` describes the present (false for a departure runway).
     var phaseIsCurrent = false
-
-    /// The single most useful line: a current runway phase, else the vertical state, else the location.
-    var headline: String {
-        (phaseIsCurrent ? phase : nil) ?? vertical ?? phase ?? location ?? ""
-    }
-
-    /// Every available line, phase first.
-    var lines: [String] { [phase, vertical, location, next].compactMap { $0 } }
 }
 
 /// Builds `PositionDescription`s in the user's units. Pure: the caller supplies the runway phase
 /// (`ApproachAnalyzer`) and nearest airport (`AirportDB.nearest(to:within:)`).
 enum PositionDescriber {
-    /// Pressure altitude from which altitudes are given as flight levels (the US transition altitude).
-    static let flightLevelFromFt = 18_000
     /// How far away the nearest airport is still worth naming.
     static let nearbyAirportNM = 40.0
     /// Below this altitude and within `destinationReferenceNM` of its destination, an arriving
@@ -59,7 +47,6 @@ enum PositionDescriber {
         let grounded = onGround || phase.map(isGroundPhase) == true
         return PositionDescription(
             phase: phase.map { phaseText($0, airborne: !grounded, text: text, now: now) },
-            vertical: grounded ? nil : verticalText(f, text: text),
             location: nearest.flatMap { location(of: f.geoPoint, airport: $0, grounded: grounded, options: sentence, locale: locale) },
             next: nextFix.map { "Next waypoint \($0.name) · \(text.distance($0.distanceNM))" },
             phaseIsCurrent: phase?.isCurrent ?? false)
@@ -92,7 +79,6 @@ enum PositionDescriber {
         let options: DisplayOptions
         let locale: Locale
         func distance(_ nm: Double) -> String { DetailFormat.distance(nm, units: options.units, locale: locale) }
-        func altitude(_ ft: Int) -> String { options.altitude(ft) }
     }
 
     private static func isGroundPhase(_ phase: RunwayPhase) -> Bool {
@@ -123,20 +109,6 @@ enum PositionDescriber {
             return "Departed \(code) on RWY \(runway) · \(FlightMath.durationText(now.timeIntervalSince(time))) ago"
         case .goAround(_, let runway): return "Go-around at \(code) from RWY \(runway)"
         }
-    }
-
-    private static func verticalText(_ f: Flight, text: Formatter) -> String {
-        let rounded = Int((Double(f.altitude) / 100).rounded()) * 100
-        let level: String
-        if rounded >= flightLevelFromFt {
-            let fl = String(format: "FL%03d", rounded / 100)
-            level = text.options.units == .metric ? "\(text.altitude(rounded)) (\(fl))" : fl
-        } else {
-            level = text.altitude(rounded)
-        }
-        if f.verticalRate > 300 { return "Climbing through \(level)" }
-        if f.verticalRate < -300 { return "Descending through \(level)" }
-        return rounded >= flightLevelFromFt ? "Cruising at \(level)" : "Level at \(level)"
     }
 
     // MARK: - Shared pieces

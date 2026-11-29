@@ -87,16 +87,6 @@ func (g *Group) Fetches() int { g.mu.Lock(); defer g.mu.Unlock(); return g.fetch
 // Len is the number of cached values.
 func (g *Group) Len() int { g.mu.Lock(); defer g.mu.Unlock(); return len(g.items) }
 
-// Peek returns a cached value without fetching, fresh or not.
-func (g *Group) Peek(key string) (Value, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if it, ok := g.items[key]; ok {
-		return it.v, true
-	}
-	return Value{}, false
-}
-
 // Get returns the fresh value for key, or fetches it once for all concurrent callers.
 func (g *Group) Get(ctx context.Context, key string, fetch FetchFunc) (Value, Result, error) {
 	g.mu.Lock()

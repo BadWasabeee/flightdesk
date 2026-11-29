@@ -139,8 +139,6 @@ final class FlightDetailModel: ObservableObject {
         tasks.forEach { $0.cancel() }
     }
 
-    var isRunning: Bool { !tasks.isEmpty }
-
     /// Starts polling. Safe to call repeatedly.
     func start() {
         guard tasks.isEmpty else { return }
@@ -385,13 +383,10 @@ final class FlightDetailModel: ObservableObject {
     /// Subtitle for a host: "LAS → MKE · Southwest Airlines" (may be empty).
     static func subtitle(for f: Flight?) -> String { DetailFormat.subtitle(for: f) }
 
-    var title: String { Self.title(for: flight, hex: hex) }
-
     /// Whether to keep showing "Looking up…", show the flight, or say it isn't being tracked.
     var loadState: DetailFormat.LoadState {
         DetailFormat.loadState(hasFlight: flight != nil, missedPolls: missedPolls, failedPolls: failedPolls)
     }
-    var subtitle: String { Self.subtitle(for: flight) }
 
     /// What's unusual: an emergency squawk, a diversion or return, or a holding pattern.
     var situation: FlightSituation? {

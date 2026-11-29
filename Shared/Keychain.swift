@@ -103,27 +103,6 @@ struct KeychainSecretStore: SecretStore {
     }
 }
 
-/// An in-memory store, for tests and previews.
-final class MemorySecretStore: SecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: String?
-    /// Times `read()` was called.
-    private(set) var reads = 0
-
-    init(_ value: String? = nil) { self.value = value }
-
-    func read() -> String? {
-        lock.lock(); defer { lock.unlock() }
-        reads += 1
-        return value
-    }
-
-    func write(_ value: String?) throws {
-        lock.lock(); defer { lock.unlock() }
-        self.value = (value?.isEmpty ?? true) ? nil : value
-    }
-}
-
 #if os(macOS)
 /// The login-keychain access list for a shared item: this app (or widget) plus every app extension
 /// inside the running app's bundle. Uses the file-based keychain's access APIs, which macOS still

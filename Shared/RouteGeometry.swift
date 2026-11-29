@@ -48,17 +48,6 @@ enum RouteGeometry {
         return best
     }
 
-    /// Splits `path` where it passes closest to `aircraft`. `flown` runs from the start to that
-    /// point on the path; `remaining` starts at the aircraft itself (so the line meets the marker
-    /// even when it's off the planned route) and continues with the rest of the path.
-    static func split(_ path: [GeoPoint], at aircraft: GeoPoint) -> (flown: [GeoPoint], remaining: [GeoPoint]) {
-        guard let best = nearestSegment(path, to: aircraft) else { return ([], []) }
-        let onPath = intermediate(path[best.index], path[best.index + 1], fraction: best.fraction)
-        let flown = FlightMath.removingRepeats(Array(path[...best.index]) + [onPath])
-        let remaining = FlightMath.removingRepeats([aircraft] + Array(path[(best.index + 1)...]))
-        return (flown.count > 1 ? flown : [], remaining.count > 1 ? remaining : [])
-    }
-
     /// Where the aircraft will be in `minutes` at its current track and ground speed, as a short
     /// great-circle line from its position; empty when it's too slow for a meaningful vector.
     static func headingVector(from p: GeoPoint, track: Double, speedKT: Double, minutes: Double = 10) -> [GeoPoint] {

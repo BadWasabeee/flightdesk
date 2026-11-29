@@ -70,13 +70,6 @@ final class SituationTracker: @unchecked Sendable {
         return streaks[hex.lowercased()]?.count ?? 0
     }
 
-    /// Forgets every aircraft.
-    func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        streaks.removeAll()
-    }
-
     /// Drops streaks that went stale, so the table stays small.
     private func prune(now: Date) {
         guard streaks.count > 64 else { return }

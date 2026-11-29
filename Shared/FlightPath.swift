@@ -394,8 +394,6 @@ struct FlightPathOverlay: Equatable, Sendable {
     /// The destination is a guess (drawn lighter).
     var aheadIsEstimate = false
 
-    var isEmpty: Bool { flown.isEmpty && lead.isEmpty && ahead.isEmpty && heading.isEmpty }
-
     /// Most coloured runs per flown line (each is a map overlay).
     static let runCap = 96
     /// Finest altitude band, in feet: fine enough that the steps read as a smooth ramp.

@@ -23,7 +23,6 @@ final class MainWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
         FlightDetail.presenter = { [weak self] hex, snapshot in self?.showDetail(hex: hex, snapshot: snapshot) }
     }
 
-    var isVisible: Bool { window?.isVisible ?? false }
     /// Some of the window is on screen (not minimised, hidden or fully covered).
     var isOnScreen: Bool { window?.occlusionState.contains(.visible) ?? false }
 

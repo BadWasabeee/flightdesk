@@ -55,15 +55,6 @@ enum DeviceName {
 }
 
 extension View {
-    /// A checkbox on macOS; the standard switch on iOS, which has no checkbox.
-    @ViewBuilder func checkboxToggleStyle() -> some View {
-        #if os(macOS)
-        toggleStyle(.checkbox)
-        #else
-        toggleStyle(.switch)
-        #endif
-    }
-
     /// A text link button on macOS; a borderless (tinted text) button on iOS.
     @ViewBuilder func linkButtonStyle() -> some View {
         #if os(macOS)

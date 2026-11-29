@@ -244,35 +244,20 @@ final class ApproachTests: XCTestCase {
         let phase = analyzer(destination: ord).phase(of: f)
         let d = PositionDescriber.describe(f, phase: phase, nearest: ord, options: imperial, locale: en)
         XCTAssertEqual(d.phase, "Final RWY 28C at ORD · 6.0 nm · on glidepath")
-        XCTAssertEqual(d.vertical, "Descending through 2,600 ft")
-        XCTAssertEqual(d.headline, d.phase)
+        XCTAssertTrue(d.phaseIsCurrent)
         let m = PositionDescriber.describe(f, phase: phase, nearest: ord, options: metric, locale: en)
         XCTAssertEqual(m.phase, "Final RWY 28C at ORD · 11 km · on glidepath")
-        XCTAssertEqual(m.vertical, "Descending through 792 m")
     }
 
     func testDescribesCruiseAndLocation() {
         let f = flight(at: move(ord.geoPoint, 315, 12), track: 90, alt: 37_020, gs: 450)
         let d = PositionDescriber.describe(f, phase: nil, nearest: ord, nextFix: NextFix(name: "PAITN", distanceNM: 34),
                                            options: imperial, locale: en)
-        XCTAssertEqual(d.vertical, "Cruising at FL370")
         XCTAssertEqual(d.location, "12 nm NW of ORD")
         XCTAssertEqual(d.next, "Next waypoint PAITN · 34 nm")
-        XCTAssertEqual(d.headline, "Cruising at FL370")
-        XCTAssertEqual(d.lines, ["Cruising at FL370", "12 nm NW of ORD", "Next waypoint PAITN · 34 nm"])
+        XCTAssertNil(d.phase)
         let m = PositionDescriber.describe(f, phase: nil, nearest: ord, options: metric, locale: en)
-        XCTAssertEqual(m.vertical, "Cruising at 11,277 m (FL370)")
         XCTAssertEqual(m.location, "22 km NW of ORD")
-    }
-
-    func testDescribesVerticalStates() {
-        let p = GeoPoint(lat: 41.5, lon: -88.5)
-        func vertical(_ alt: Int, _ vr: Double) -> String? {
-            PositionDescriber.describe(flight(at: p, track: 0, alt: alt, vr: vr), phase: nil, nearest: nil, options: imperial, locale: en).vertical
-        }
-        XCTAssertEqual(vertical(6_040, -1_200), "Descending through 6,000 ft")
-        XCTAssertEqual(vertical(24_000, 1_800), "Climbing through FL240")
-        XCTAssertEqual(vertical(4_000, 0), "Level at 4,000 ft")
     }
 
     func testDescribesRunwayPhases() {
@@ -280,7 +265,6 @@ final class ApproachTests: XCTestCase {
         let landed = PositionDescriber.describe(ground, phase: .landed(airport: ord, runway: "28C"), nearest: ord,
                                                 onGround: true, options: imperial, locale: en)
         XCTAssertEqual(landed.phase, "Landed at ORD on RWY 28C")
-        XCTAssertNil(landed.vertical)
         XCTAssertEqual(landed.location, "At ORD")
 
         let climb = flight(at: move(rwy10L28R.high.threshold, 90, 1), track: 90, alt: 1_500, vr: 2_500, gs: 170)
@@ -289,11 +273,11 @@ final class ApproachTests: XCTestCase {
         XCTAssertEqual(PositionDescriber.describe(ground, phase: .takingOff(airport: ord, runway: "10L"), nearest: ord,
                                                   onGround: true, options: imperial, locale: en).phase, "Taking off from ORD on RWY 10L")
 
-        // A departure is history: the headline stays on what the aircraft is doing now.
+        // A departure is history, not what the aircraft is doing now.
         let cruise = flight(at: move(ord.geoPoint, 240, 300), track: 240, alt: 37_000, gs: 460)
         let departed = PositionDescriber.describe(cruise, phase: .departed(airport: ord, runway: "10L", time: t0), nearest: nil,
                                                   options: imperial, locale: en, now: t0 + 3_000)
         XCTAssertEqual(departed.phase, "Departed ORD on RWY 10L · 50 m ago")
-        XCTAssertEqual(departed.headline, "Cruising at FL370")
+        XCTAssertFalse(departed.phaseIsCurrent)
     }
 }

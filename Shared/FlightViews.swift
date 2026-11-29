@@ -140,7 +140,6 @@ struct PanelMetrics: Equatable {
     var rowFont: CGFloat { layout == .extraLarge ? 12 : 11 }
     var rowHeight: CGFloat { rowFont + 5 }
     var rowSpacing: CGFloat { 5 }
-    var rowMarkSize: CGFloat { rowFont + 4 }
     var footerHeight: CGFloat { 12 }
     /// XL has room for board-style column headings over the list.
     var showsColumnHeader: Bool { layout == .extraLarge }
@@ -150,8 +149,6 @@ struct PanelMetrics: Equatable {
     var supportsList: Bool { layout == .large || layout == .extraLarge || layout == .panel }
     /// The live panel always has the same height, so it doesn't jump as flights come and go.
     var fixedRowCount: Int? { layout == .panel ? 4 : nil }
-    /// Large and XL put the aircraft count in a footer under the list; others show it in the header.
-    var showsFooter: Bool { layout == .large || layout == .extraLarge }
 
     enum Stats { case compact, inline, grid, fullGrid }
     var stats: Stats {

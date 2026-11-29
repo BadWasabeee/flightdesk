@@ -186,17 +186,6 @@ final class DetailExtrasTests: XCTestCase {
         XCTAssertNil(FlightSituation.squawk(nil))
     }
 
-    func testArrivalStates() {
-        XCTAssertEqual(DetailFormat.arrival(remainingNM: 2, speedKT: 0, altitudeFt: 0, verticalRate: 0, onGround: true), .landed)
-        XCTAssertNil(DetailFormat.arrival(remainingNM: 900, speedKT: 10, altitudeFt: 0, verticalRate: 0, onGround: true))
-        XCTAssertEqual(DetailFormat.arrival(remainingNM: 4, speedKT: 150, altitudeFt: 1_200, verticalRate: -700, onGround: false), .landing)
-        XCTAssertEqual(DetailFormat.arrival(remainingNM: 450, speedKT: 450, altitudeFt: 36_000, verticalRate: 0, onGround: false),
-                       .estimate(3_600 + DetailFormat.terminalAllowance), "includes the terminal-area allowance")
-        // In the terminal area the heading-blind form says nothing rather than "in 2 m".
-        XCTAssertNil(DetailFormat.arrival(remainingNM: 11, speedKT: 280, altitudeFt: 6_000, verticalRate: -800, onGround: false))
-        XCTAssertNil(DetailFormat.arrival(remainingNM: 450, speedKT: 20, altitudeFt: 36_000, verticalRate: 0, onGround: false))
-    }
-
     func testMapDetailLevels() {
         XCTAssertEqual(DetailFormat.MapDetail(latitudeSpan: 1), .labelled)
         XCTAssertEqual(DetailFormat.MapDetail(latitudeSpan: 8), .icons)

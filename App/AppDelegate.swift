@@ -1,6 +1,5 @@
 import Cocoa
 import SwiftUI
-import ServiceManagement
 
 @main
 enum FlightDeskMain {

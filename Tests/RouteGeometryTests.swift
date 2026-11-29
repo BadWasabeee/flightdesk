@@ -25,59 +25,6 @@ final class RouteGeometryTests: XCTestCase {
         XCTAssertEqual(after.distance, 120, accuracy: 0.5)
     }
 
-    // MARK: Split at the aircraft
-
-    func testSplitMidRoute() throws {
-        let path = FlightMath.greatCircle(from: jfk, to: lhr)
-        let aircraft = path[30]
-        let (flown, remaining) = RouteGeometry.split(path, at: aircraft)
-        let start = try XCTUnwrap(remaining.first), end = try XCTUnwrap(remaining.last)
-        XCTAssertEqual(start, aircraft)
-        XCTAssertEqual(distance(end, lhr), 0, accuracy: 0.01)
-        XCTAssertEqual(distance(try XCTUnwrap(flown.first), jfk), 0, accuracy: 0.01)
-        XCTAssertEqual(distance(try XCTUnwrap(flown.last), aircraft), 0, accuracy: 0.5)
-        // Together they cover the whole route, with nothing behind the aircraft left in the dashed part.
-        let total = distance(jfk, lhr)
-        XCTAssertEqual(pathLength(flown) + pathLength(remaining), total, accuracy: 2)
-        XCTAssertEqual(pathLength(remaining), distance(aircraft, lhr), accuracy: 2)
-    }
-
-    func testSplitOffRouteStartsAtAircraft() throws {
-        let path = [GeoPoint(lat: 0, lon: 0), GeoPoint(lat: 0, lon: 5), GeoPoint(lat: 0, lon: 10)]
-        let aircraft = GeoPoint(lat: 0.5, lon: 6)   // 30 nm north of the route, past the middle fix
-        let (flown, remaining) = RouteGeometry.split(path, at: aircraft)
-        XCTAssertEqual(remaining, [aircraft, GeoPoint(lat: 0, lon: 10)])
-        XCTAssertEqual(flown.count, 3)
-        XCTAssertEqual(try XCTUnwrap(flown.last).lon, 6, accuracy: 0.01)
-        XCTAssertEqual(try XCTUnwrap(flown.last).lat, 0, accuracy: 0.01)
-    }
-
-    func testSplitBeforeDepartureKeepsWholeRoute() {
-        let path = FlightMath.greatCircle(from: jfk, to: lhr)
-        let (flown, remaining) = RouteGeometry.split(path, at: jfk)
-        XCTAssertTrue(flown.isEmpty)
-        XCTAssertEqual(pathLength(remaining), distance(jfk, lhr), accuracy: 1)
-    }
-
-    func testSplitAtDestinationLeavesNothingAhead() {
-        let path = FlightMath.greatCircle(from: jfk, to: lhr)
-        XCTAssertTrue(RouteGeometry.split(path, at: lhr).remaining.isEmpty)
-    }
-
-    func testSplitHasNoRepeatedVertices() {
-        let path = FlightMath.greatCircle(from: jfk, to: lhr)
-        // Exactly on a vertex: the projected point and the vertex must not both be kept.
-        let (flown, remaining) = RouteGeometry.split(path, at: path[20])
-        for line in [flown, remaining] {
-            for (a, b) in zip(line, line.dropFirst()) { XCTAssertGreaterThanOrEqual(distance(a, b), 0.01) }
-        }
-    }
-
-    func testSplitDegeneratePath() {
-        XCTAssertTrue(RouteGeometry.split([], at: jfk).remaining.isEmpty)
-        XCTAssertTrue(RouteGeometry.split([lhr], at: jfk).remaining.isEmpty)
-    }
-
     // MARK: Antimeridian
 
     func testAntimeridianSplitEastbound() throws {
@@ -158,9 +105,5 @@ final class RouteGeometryTests: XCTestCase {
         let fr = DetailCamera.localRegion(around: GeoPoint(lat: 89, lon: 0), radiusNM: 100)
         XCTAssertLessThanOrEqual(fr.longitudeDelta, 360)
         XCTAssertEqual(fr.longitudeDelta, fr.latitudeDelta / 0.2, accuracy: 1e-9)
-    }
-
-    private func pathLength(_ points: [GeoPoint]) -> Double {
-        zip(points, points.dropFirst()).reduce(0) { $0 + distance($1.0, $1.1) }
     }
 }

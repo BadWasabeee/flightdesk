@@ -345,27 +345,6 @@ enum DetailFormat {
         return parts.joined(separator: " · ")
     }
 
-    /// Arrival state shown on the route card (the older, heading-blind form; prefer `ArrivalState`).
-    enum Arrival: Equatable {
-        case landed
-        case landing
-        /// Time to go, including the terminal-area allowance (an estimate, labelled as such).
-        case estimate(TimeInterval)
-    }
-
-    /// `arrivalState` without heading or runway information: nil wherever that would say
-    /// "being sequenced" (nothing honest to say), and en-route estimates include the
-    /// terminal-area allowance.
-    static func arrival(remainingNM: Double, speedKT: Double, altitudeFt: Int, verticalRate: Double, onGround: Bool) -> Arrival? {
-        switch arrivalState(remainingNM: remainingNM, speedKT: speedKT, altitudeFt: altitudeFt,
-                            verticalRate: verticalRate, onGround: onGround) {
-        case .landed?: .landed
-        case .landing?: .landing
-        case .estimate(let t)?, .final(let t)?: .estimate(t)
-        case .sequencing?, nil: nil
-        }
-    }
-
     // MARK: Arrival estimate
 
     /// Within this distance of the destination and below `terminalCeilingFt`, an aircraft is in

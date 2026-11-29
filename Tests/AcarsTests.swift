@@ -111,10 +111,10 @@ final class AcarsTests: XCTestCase {
 
     func testNoiseIsHiddenUnlessShowingAll() throws {
         let f = try flight()
-        let visible = f.visibleMessages(showAll: false)
+        let visible = f.messages.filter { !$0.isNoise }
         XCTAssertEqual(visible.count, 3)
         XCTAssertTrue(visible.allSatisfy { $0.label == "H1" })
-        XCTAssertEqual(f.visibleMessages(showAll: true).count, 6)
+        XCTAssertEqual(f.messages.count, 6)
         let noise = f.messages.filter(\.isNoise)
         XCTAssertEqual(Set(noise.map(\.plainLabel)), ["Link frame", "Link test", "Keep-alive"])
         // An H1 with no text has nothing to read either.

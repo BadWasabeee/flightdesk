@@ -129,11 +129,6 @@ enum FlightRowText {
         return f.looksLikeAirline ? f.callsign : "Private / general aviation"
     }
 
-    /// Vertical speed for the inspector: "+1,800 fpm" / "−4.2 m/s", or "Level". See `MeasureFormat.verticalSpeed`.
-    static func verticalSpeed(_ rate: Double, units: UnitSystem) -> String {
-        MeasureFormat.verticalSpeed(rate, units: units)
-    }
-
     /// VoiceOver label: who the aircraft is.
     static func accessibilityLabel(_ f: Flight) -> String {
         var parts = [f.displayNumber]

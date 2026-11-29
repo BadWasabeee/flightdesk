@@ -145,12 +145,6 @@ func Resume(base int64, blob []byte) (enc *Encoder, last Point, ok bool, err err
 	return enc, enc.last.point(), true, nil
 }
 
-// Len is the number of points encoded so far (including any resumed ones).
-func (e *Encoder) Len() int { return e.n }
-
-// Base is the leg start time the encoder's offsets are relative to.
-func (e *Encoder) Base() int64 { return e.base }
-
 // Append encodes p onto dst and returns the extended slice. The first point ever encoded also
 // writes the version byte, so dst for the first call should be the (empty) start of the blob.
 func (e *Encoder) Append(dst []byte, p Point) ([]byte, error) {

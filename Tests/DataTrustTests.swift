@@ -251,7 +251,6 @@ final class DataTrustTests: XCTestCase {
         for v in [-2_345.0, -301, 0, 650, 4_100] {
             let s = MeasureFormat.verticalSpeed(v, units: .imperial)
             XCTAssertEqual(DetailFormat.verticalRate(v, units: .imperial), s)
-            XCTAssertEqual(FlightRowText.verticalSpeed(v, units: .imperial), s)
             XCTAssertEqual(BoardFormat.verticalSpeed(v, standard), s)
             XCTAssertEqual(ClimbState(verticalRate: v) == .level, s == "Level")
         }
