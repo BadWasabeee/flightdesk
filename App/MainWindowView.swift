@@ -1,8 +1,8 @@
 import SwiftUI
 import MapKit
 
-/// Main window content: a searchable aircraft list beside either the live radar map (with an
-/// inspector for the selection) or the full detail of one flight. Settings replaces both: its
+/// Main window content: a searchable aircraft list beside either the live radar map or the full
+/// detail of one flight (one click on a plane or row opens it). Settings replaces both: its
 /// tabs fill the sidebar and the selected pane the content area, with Back returning to either.
 struct MainWindowView: View {
     @ObservedObject var store: LiveStore
@@ -67,7 +67,8 @@ struct MainWindowView: View {
                 LogbookContent(radar: radar, model: radar.logbook)
                     .transition(.opacity)
             } else if let detail = radar.detail {
-                FlightDetailView(model: detail)
+                FlightDetailView(model: detail, startDistance: radar.detailDistance ?? radar.mapDistance,
+                                 onDistanceChange: { [radar] in radar.detailDistance = $0 })
                     .id(detail.hex)
                     .environment(\.openFlightDetail) { [radar] f in
                         withAnimation(MainWindowController.motion) { radar.showDetail(hex: f.id, snapshot: f) }
@@ -76,17 +77,9 @@ struct MainWindowView: View {
             } else {
                 RadarMap(radar: radar, radiusNM: store.settings.radius.nm, placeName: store.placeName,
                          locationStatus: store.locationStatus)
-                    .inspector(isPresented: inspectorShown) {
-                        FlightInspector(radar: radar)
-                            .inspectorColumnWidth(min: 260, ideal: 290, max: 360)
-                    }
                     .transition(.opacity)
             }
         }
-    }
-
-    private var inspectorShown: Binding<Bool> {
-        Binding(get: { radar.selected != nil }, set: { if !$0 { radar.selection = nil } })
     }
 
     // MARK: Title
@@ -215,7 +208,7 @@ private struct FlightList: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            List(selection: $radar.selection) {
+            List(selection: selection) {
                 if !flights.isEmpty {
                     Section {
                         ForEach(flights) {
@@ -243,6 +236,15 @@ private struct FlightList: View {
             }
             .overlay { emptyState }
         }
+    }
+
+    /// Selecting a row (click or arrow keys) shows that flight's detail in the window, and the
+    /// detail follows the selection as it moves, like Mail's message list.
+    private var selection: Binding<Flight.ID?> {
+        Binding(get: { radar.selection }, set: { id in
+            guard let id else { radar.selection = nil; return }
+            if let f = flight([id]), radar.detail?.hex != id { radar.open(f) } else { radar.selection = id }
+        })
     }
 
     private func flight(_ ids: Set<Flight.ID>) -> Flight? {
@@ -389,6 +391,7 @@ private struct RadarMap: View {
     @State private var labelled: Set<String> = []
     @State private var hovered: String?
     @Environment(\.displayOptions) private var o
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(radar: RadarModel, radiusNM: Int, placeName: String, locationStatus: String) {
@@ -407,17 +410,6 @@ private struct RadarMap: View {
     }
 
     private var motion: Animation? { reduceMotion ? nil : .default }
-
-    /// The selected aircraft's route ahead: along its decoded ACARS route (not during a diversion
-    /// or return), else a great circle to where it's going; empty when that's unknown.
-    private func aheadPath(of f: Flight) -> [GeoPoint] {
-        if let route = radar.acarsRoutes[f.id], f.pathSituation?.newDestination == nil,
-           let plan = route.plan(aircraft: f.geoPoint, origin: f.route?.from.geoPoint, destination: f.route?.to.geoPoint) {
-            return plan.remaining
-        }
-        guard f.route != nil, let to = f.destination else { return [] }
-        return FlightMath.removingRepeats(FlightMath.greatCircle(from: f.geoPoint, to: to.geoPoint))
-    }
 
     var body: some View {
         let selected = radar.flights.first { $0.id == radar.selection }
@@ -449,32 +441,9 @@ private struct RadarMap: View {
                 }
             }
             if let selected {
-                // Ahead: dashes along the route the aircraft reported over ACARS (when a detail decoded
-                // it), else a great circle to the destination. Each dash has a dark rim (its casing is
-                // dashed too, with wider round caps) so it reads over land, water and dark mode alike.
-                ForEach(Array(RouteGeometry.antimeridianSafe(aheadPath(of: selected)).enumerated()), id: \.offset) { _, ahead in
-                    MapPolyline(coordinates: ahead.map(coordinate))
-                        .stroke(Color.black.opacity(0.3), style: StrokeStyle(lineWidth: 5, lineCap: .round, dash: [7, 7]))
-                    MapPolyline(coordinates: ahead.map(coordinate))
-                        .stroke(Color.accentColor.opacity(0.7), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [7, 7]))
-                }
-                // Flown: the recorded track (when OpenSky has it), then live positions since selection.
-                let flown = FlightMath.removingRepeats(radar.tracks[selected.id, default: []] + radar.trail + [selected.geoPoint])
-                if flown.count > 1 {
-                    MapPolyline(coordinates: flown.map(coordinate))
-                        .stroke(Color.black.opacity(0.3), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                    MapPolyline(coordinates: flown.map(coordinate))
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-                }
-                if let r = selected.route {
-                    airport(r.from, role: "Departure")
-                    if let s = selected.pathSituation, let to = s.newDestination {
-                        airport(r.to, role: "Scheduled destination", struck: true)
-                        if to.code != r.from.code { airport(to, role: s.headline) }
-                    } else {
-                        airport(r.to, role: "Destination")
-                    }
-                }
+                // The selected aircraft's path, drawn as in its detail (shared with the iPhone map).
+                FlightPathContent(overlay: radar.pathOverlay(for: selected), scheme: scheme)
+                FlightAirportsContent(flight: selected)
             }
             // The selected aircraft is drawn last so it sits on top.
             ForEach(radar.flights.filter { $0.id != radar.selection }) { aircraft($0, selected: false) }
@@ -488,6 +457,7 @@ private struct RadarMap: View {
         .onMapCameraChange(frequency: .onEnd) { context in
             region = context.region
             radar.mapRegion = context.region
+            radar.mapDistance = context.camera.distance
             relabel()
         }
         .background {
@@ -535,40 +505,12 @@ private struct RadarMap: View {
     private func aircraft(_ f: Flight, selected: Bool) -> some MapContent {
         Annotation(f.displayNumber, coordinate: coordinate(f.geoPoint), anchor: .center) {
             AircraftMarker(f: f, selected: selected, showsLabel: selected || labelled.contains(f.id) || hovered == f.id)
-                .onTapGesture { radar.selection = f.id }
-                .simultaneousGesture(TapGesture(count: 2).onEnded { radar.open(f) })
+                .onTapGesture { radar.open(f) }
                 .onHover { inside in
                     if inside { hovered = f.id } else if hovered == f.id { hovered = nil }
                 }
                 .contextMenu { FlightMenu(f: f, radar: radar) }
-                .accessibilityAction { radar.selection = f.id }
-                .accessibilityAction(named: "Open Details") { radar.open(f) }
-        }
-        .annotationTitles(.hidden)
-    }
-
-    /// An origin or destination: a ringed dot with the airport code beneath. `struck` marks a
-    /// scheduled destination the flight is no longer heading for.
-    private func airport(_ a: Airport, role: String, struck: Bool = false) -> some MapContent {
-        Annotation("", coordinate: coordinate(a.geoPoint), anchor: .center) {
-            VStack(spacing: 2) {
-                Circle()
-                    .fill(Color(nsColor: .windowBackgroundColor))
-                    .frame(width: 10, height: 10)
-                    .overlay(Circle().stroke(Color.accentColor, lineWidth: 2.5))
-                Text(a.code)
-                    .font(.system(size: 11, weight: .bold))
-                    .strikethrough(struck)
-                    .foregroundStyle(.primary)
-                    .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 1.5)
-                    .shadow(color: Color(nsColor: .windowBackgroundColor), radius: 1.5)
-            }
-            .opacity(struck ? 0.55 : 1)
-            // Keep the dot (not the code) on the airport.
-            .offset(y: 8)
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(role) airport, \(a.code)\(a.city.isEmpty ? "" : ", \(a.city)")")
+                .accessibilityAction { radar.open(f) }
         }
         .annotationTitles(.hidden)
     }
@@ -630,204 +572,6 @@ private struct NoLocationCard: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
         .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-// MARK: - Inspector
-
-private struct FlightInspector: View {
-    @ObservedObject var radar: RadarModel
-    @Environment(\.displayOptions) private var o
-
-    var body: some View {
-        if let f = radar.selected {
-            VStack(spacing: 0) {
-                header(f)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                Form {
-                    if !radar.flights.contains(where: { $0.id == f.id }) {
-                        Section {
-                            Label("Out of range — last known position", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if let s = f.situation {
-                        Section {
-                            Label(s.title, systemImage: s.symbol)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(s.tint)
-                                .accessibilityLabel(s.spoken)
-                        }
-                    }
-                    position(f)
-                    if let r = f.route {
-                        Section("Route") {
-                            route(r, f)
-                            DestinationWeatherRow(airport: f.destination ?? r.to, units: o.units)
-                        }
-                    }
-                    Section("Flight") {
-                        fact("Altitude", o.altitude(f.altitude))
-                        fact("Vertical Speed", FlightRowText.verticalSpeed(f.verticalRate, units: o.units))
-                        fact("Ground Speed", o.speed(f.speed))
-                        fact("Track", f.track.map { "\(Int($0.rounded()))° \(FlightMath.compassPoint($0))" } ?? "—")
-                        if let squawk = f.squawk {
-                            LabeledContent("Squawk") {
-                                let alert = FlightSituation.squawk(squawk)
-                                Text(alert.map { "\(squawk) · \($0.headline)" } ?? squawk)
-                                    .monospacedDigit()
-                                    .foregroundStyle(alert?.tint ?? Color.primary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    Section("From You") {
-                        fact("Distance", o.distance(f.distance))
-                        fact("Direction", "\(FlightMath.compassPoint(f.bearing)) · \(Int(f.bearing.rounded()))°")
-                    }
-                    Section("Aircraft") {
-                        if let model = f.aircraft?.model, !model.isEmpty { fact("Model", model) }
-                        fact("Type", f.typeCode.isEmpty ? "—" : f.typeCode)
-                        fact("Registration", f.reg)
-                        if !f.callsign.isEmpty && f.callsign != f.displayNumber { fact("Callsign", f.callsign) }
-                        fact("ICAO Hex", f.id.uppercased())
-                    }
-                }
-                .formStyle(.grouped)
-                .scrollContentBackground(.hidden)
-                Divider()
-                Button { radar.open(f) } label: {
-                    Text("Open Details").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .help("Show the full flight detail (Return)")
-                .padding(12)
-            }
-        } else {
-            ContentUnavailableView("No Selection", systemImage: "airplane",
-                                   description: Text("Select an aircraft in the list or on the map."))
-        }
-    }
-
-    /// The position headline ("Final RWY 28C at ORD · 6.0 nm · on glidepath", "Descending through
-    /// 6,000 ft") and, on final, the touchdown time; from the phase worked out at the last fetch.
-    @ViewBuilder private func position(_ f: Flight) -> some View {
-        let phase = radar.runwayPhases[f.id]
-        let headline = PositionDescriber.describe(f, phase: phase, options: o).headline
-        if !headline.isEmpty {
-            Section("Position") {
-                Label(headline, systemImage: phase?.symbol ?? "location")
-                    .foregroundStyle(phase?.isCaution == true ? Color.orange : Color.primary)
-                    .textSelection(.enabled)
-                if case .finalApproach(let fa)? = phase {
-                    Text(PositionDescriber.touchdown(fa, now: radar.runwayPhasesTime))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func header(_ f: Flight) -> some View {
-        HStack(spacing: 12) {
-            FlightBadge(f: f, size: 40)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(FlightRowText.operatorName(f))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text(f.displayNumber)
-                    .font(.title2.weight(.bold))
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func route(_ r: RouteInfo, _ f: Flight) -> some View {
-        VStack(spacing: 8) {
-            let to = f.destination ?? r.to
-            HStack(alignment: .firstTextBaseline) {
-                airport(r.from, alignment: .leading)
-                Spacer()
-                if let s = f.pathSituation, s.newDestination != nil {
-                    // "~~DEN~~ MKE": the scheduled destination struck through beside the new one.
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(r.to.code).font(.callout).strikethrough().foregroundStyle(.secondary)
-                        airport(to, alignment: .trailing).foregroundStyle(s.tint)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(s.spoken)
-                } else {
-                    airport(to, alignment: .trailing)
-                }
-            }
-            RouteLine(iconSize: 12, progress: f.progress)
-            let flown = FlightService.gcDistance(r.from.lat, r.from.lon, f.lat, f.lon)
-            let left = FlightService.gcDistance(f.lat, f.lon, to.lat, to.lon)
-            Text("\(o.distance(flown)) flown · \(o.distance(left)) to go")
-                .font(.caption)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func airport(_ a: Airport, alignment: HorizontalAlignment) -> some View {
-        VStack(alignment: alignment, spacing: 0) {
-            Text(a.code).font(.title3.weight(.semibold))
-            Text(a.city).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func fact(_ label: String, _ value: String) -> some View {
-        LabeledContent(label) {
-            Text(value).monospacedDigit().textSelection(.enabled)
-        }
-    }
-}
-
-/// One line for the destination's latest METAR: the flight-category dot and the wind. Loaded through
-/// the shared `WeatherService` cache (so it costs no request when the detail already has it).
-private struct DestinationWeatherRow: View {
-    let airport: Airport
-    let units: UnitSystem
-    @State private var metar: Metar?
-    @State private var loadedFor: String?
-
-    var body: some View {
-        Group {
-            if let m = metar, loadedFor == airport.code {
-                LabeledContent("Weather at \(airport.code)") {
-                    HStack(spacing: 5) {
-                        Circle().fill(m.category?.tint ?? .secondary).frame(width: 8, height: 8)
-                            .accessibilityHidden(true)
-                        Text([m.category?.rawValue, m.wind.map { WeatherFormat.wind($0, units: units) }]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .monospacedDigit()
-                            .textSelection(.enabled)
-                    }
-                }
-                .help(m.raw)
-            }
-        }
-        .task(id: airport.code) {
-            guard let station = WeatherStation.icao(for: airport) else { metar = nil; return }
-            // The cache decides when a request is due; this just picks up newer reports.
-            while !Task.isCancelled {
-                let found = await WeatherService.shared.metars([station])[station]
-                guard !Task.isCancelled else { return }
-                metar = found
-                loadedFor = airport.code
-                try? await Task.sleep(for: .seconds(120))
-            }
-        }
     }
 }
 

@@ -7,6 +7,7 @@
 //   FLIGHTDESK_UI_OPEN=nearest                   opens the nearest aircraft once data arrives
 //   FLIGHTDESK_UI_URL=flightdesk://…             handles a deep link exactly as .onOpenURL does
 //                                                (`simctl openurl` stops at a confirmation alert)
+//   FLIGHTDESK_UI_LOCATION=lat,lon               stands in for the saved location (nothing is stored)
 //   FLIGHTDESK_SNAPSHOT_DIR=<dir>                renders every widget face to PNGs in <dir> (relative
 //                                                paths go in the app's tmp folder), sample sky with
 //                                                FLIGHTDESK_SNAPSHOT_SAMPLE=1, LED/standard with

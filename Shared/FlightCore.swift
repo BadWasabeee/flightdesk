@@ -27,6 +27,13 @@ enum Shared {
     static let defaults: UserDefaults = groupID.isEmpty ? .standard : (UserDefaults(suiteName: groupID) ?? .standard)
 
     static var location: (lat: Double, lon: Double, name: String)? {
+        #if DEBUG
+        // FLIGHTDESK_UI_LOCATION=lat,lon stands in for the saved location (debug builds; nothing is stored).
+        if let raw = ProcessInfo.processInfo.environment["FLIGHTDESK_UI_LOCATION"] {
+            let parts = raw.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            if parts.count == 2 { return (parts[0], parts[1], "Debug location") }
+        }
+        #endif
         guard let la = defaults.object(forKey: "lat") as? Double,
               let lo = defaults.object(forKey: "lon") as? Double else { return nil }
         return (la, lo, defaults.string(forKey: "placeName") ?? "")

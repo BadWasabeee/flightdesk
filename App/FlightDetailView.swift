@@ -51,15 +51,13 @@ final class FlightDetailModel: ObservableObject {
     @Published private(set) var departureWeather: AirportConditions?
     @Published private(set) var arrivalWeather: AirportConditions?
 
-    /// Planned great-circle route, origin to destination (cached; recomputed when data changes).
+    /// Planned route, origin to destination, for framing the whole flight (cached; recomputed when data changes).
     private(set) var plannedPath: [GeoPoint] = []
-    /// Flown track (cached): the recorded track plus live positions since.
-    private(set) var flownPath: [GeoPoint] = []
-    /// What's drawn, split at the antimeridian: the flown track, the planned route still ahead
-    /// of the aircraft, and (when the route is unknown) a short vector along its heading.
-    private(set) var flownLines: [[GeoPoint]] = []
-    private(set) var remainingLines: [[GeoPoint]] = []
-    private(set) var headingLines: [[GeoPoint]] = []
+    /// The best flown track (cached): recorded history plus live positions since, outliers
+    /// dropped and gently smoothed (see `FlightPath.bestTrack`). The map's line ends at the aircraft.
+    private(set) var flownTrack: [TimedPoint] = []
+    /// What the map draws for the flight's path, ending at the aircraft (see `pathOverlay(marker:)`).
+    private(set) var pathOverlay = FlightPathOverlay()
     /// How `acarsRoute` runs on from the aircraft, while it fits the flight (cached with the paths).
     private(set) var routePlan: AcarsRoutePlan?
     /// Placed ACARS route waypoints still ahead, for the map.
@@ -100,6 +98,8 @@ final class FlightDetailModel: ObservableObject {
     private var enrichedCallsign: String?
     private var tasks: [Task<Void, Never>] = []
     private var lastPlannedKey = ""
+    /// What `flownTrack` was last built from.
+    private var lastTrackKey: [Double] = []
     private var acarsCursor = AcarsCursor()
     /// Departure and destination the aircraft reported over ACARS: a route used only when the
     /// scheduled one is missing or doesn't fit (see `RouteResolver`).
@@ -400,7 +400,8 @@ final class FlightDetailModel: ObservableObject {
     /// one), along the ACARS route when it's drawn.
     var remainingNM: Double? {
         guard let f = flight, let to = f.destination else { return nil }
-        return routePlan?.remainingNM ?? FlightService.gcDistance(f.lat, f.lon, to.lat, to.lon)
+        guard routePlan != nil else { return FlightService.gcDistance(f.lat, f.lon, to.lat, to.lon) }
+        return AcarsRoute.length(FlightPath.ahead(from: f.geoPoint, flight: f, plan: routePlan))
     }
 
     /// The route card's footnote: how the route was worked out and where its drawn path comes from.
@@ -430,7 +431,8 @@ final class FlightDetailModel: ObservableObject {
         } else {
             routePlan = nil
         }
-        waypointMarks = (routePlan?.ahead ?? []).enumerated().compactMap { i, w in
+        let aheadFixes = flight.map { FlightPath.aheadFixes(from: $0.geoPoint, plan: routePlan, destination: $0.destination?.geoPoint) } ?? []
+        waypointMarks = aheadFixes.enumerated().compactMap { i, w in
             w.point.map { WaypointMark(id: "wp\(i)-\(w.name)", point: $0, label: w.label) }
         }
         if let plan = routePlan {
@@ -443,37 +445,37 @@ final class FlightDetailModel: ObservableObject {
                 plannedPath = r.map { FlightMath.removingRepeats(FlightMath.greatCircle(from: $0.from.geoPoint, to: (to ?? $0.to).geoPoint)) } ?? []
             }
         }
-        // Merge by time so the line always runs through the aircraft's current position. Without a
-        // recorded track, positions reported over ACARS stand in for it until the first live one.
+        // Without a recorded track, positions reported over ACARS stand in for it until the first live one.
         let end = history.last?.time ?? .distantPast
         let live = trail.filter { $0.time > end }
         let firstLive = live.first?.time ?? .distantFuture
         let recorded = history.isEmpty ? (acarsRoute?.positions ?? []).filter { $0.time < firstLive } : history
         updatePosition(trail: recorded + live)
-        var points = recorded.map(\.point) + live.map(\.point)
-        if let f = flight, points.last != f.geoPoint { points.append(f.geoPoint) }
-        // Without a recorded track, join the origin to the first observed position.
-        if history.isEmpty, let r, let first = points.first {
-            points = FlightMath.greatCircle(from: r.from.geoPoint, to: first).dropLast() + points
+        let recordedEnd: Double = recorded.last?.time.timeIntervalSince1970 ?? 0
+        let liveEnd: Double = live.last?.time.timeIntervalSince1970 ?? 0
+        let trackKey: [Double] = [Double(recorded.count), recordedEnd, Double(live.count), liveEnd]
+        if trackKey != lastTrackKey {
+            lastTrackKey = trackKey
+            flownTrack = FlightPath.bestTrack(history: recorded, live: live)
         }
-        flownPath = FlightMath.removingRepeats(points)
-        flownLines = RouteGeometry.antimeridianSafe(flownPath)
+        pathOverlay = pathOverlay(marker: nil)
+    }
 
-        // The flown part of the route is shown by the track, so only what's ahead is dashed.
-        if let f = flight, case .returning(let origin)? = f.pathSituation {
-            remainingLines = RouteGeometry.antimeridianSafe(FlightMath.removingRepeats(FlightMath.greatCircle(from: f.geoPoint, to: origin.geoPoint)))
-        } else if let plan = routePlan {
-            remainingLines = RouteGeometry.antimeridianSafe(plan.remaining)
-        } else if let f = flight, r != nil {
-            remainingLines = RouteGeometry.antimeridianSafe(RouteGeometry.split(plannedPath, at: f.geoPoint).remaining)
-        } else {
-            remainingLines = []
+    /// The flight's path for a map, with the flown line ending exactly at `marker` (where the map
+    /// draws the aircraft) and the route ahead starting there. Nil uses the latest reported position.
+    func pathOverlay(marker: GeoPoint?) -> FlightPathOverlay {
+        guard let f = flight else { return FlightPathOverlay() }
+        let at = marker ?? f.geoPoint
+        let live = TimedPoint(point: at, time: marker == nil ? (lastSeen ?? .distantPast) : Date(),
+                              altitudeFt: onGround ? 0 : Double(f.altitude), onGround: onGround)
+        let ahead = FlightPath.ahead(from: at, flight: f, plan: routePlan)
+        var heading: [GeoPoint] = []
+        if ahead.isEmpty, f.route == nil, isLive, !onGround, let track = f.track {
+            heading = RouteGeometry.headingVector(from: at, track: track, speedKT: f.speed)
         }
-        if let f = flight, r == nil, routePlan == nil, isLive, !onGround, let track = f.track {
-            headingLines = RouteGeometry.antimeridianSafe(RouteGeometry.headingVector(from: f.geoPoint, track: track, speedKT: f.speed))
-        } else {
-            headingLines = []
-        }
+        return FlightPathOverlay.make(track: flownTrack, live: live, origin: (f.route?.from ?? departedFrom)?.geoPoint,
+                                      ahead: ahead, heading: heading, aheadIsEstimate: destinationEstimated,
+                                      liveTrack: f.track)
     }
 
     /// Works out the runway phase and position description from the live report and `samples`
@@ -490,7 +492,7 @@ final class FlightDetailModel: ObservableObject {
         let qnh = qnhHPa ?? AirportConditions.altimeterHPa(near: f.geoPoint, in: [departureWeather, arrivalWeather].compactMap { $0 })
         let phase = isLive ? analyzer.phase(of: f, onGround: onGround, trail: samples, qnhHPa: qnh)
                            : analyzer.departure(trail: samples)
-        let next = routePlan?.ahead.first.flatMap { w in
+        let next = FlightPath.aheadFixes(from: f.geoPoint, plan: routePlan, destination: f.destination?.geoPoint).first.flatMap { w in
             w.point.map { NextFix(name: w.label, distanceNM: FlightService.gcDistance(f.lat, f.lon, $0.lat, $0.lon)) }
         }
         let now = Date()
@@ -564,6 +566,11 @@ enum AcarsState: Equatable {
 /// glides to the new flight, and the sidebar crossfades. The host owns `start()`/`stop()`.
 struct FlightDetailView: View {
     @ObservedObject var model: FlightDetailModel
+    /// The camera distance (map scale) to open at, e.g. the radar map's, so opening a flight never
+    /// zooms; nil opens on a local view around the aircraft.
+    var startDistance: Double? = nil
+    /// Reports the map's camera distance as the user zooms (the host keeps it for the next plane).
+    var onDistanceChange: ((Double) -> Void)? = nil
     @State private var camera: MapCameraPosition = .automatic
     @State private var latitudeSpan: Double = 180
     /// The map's camera as last reported, so a switch can keep the user's zoom level.
@@ -578,6 +585,14 @@ struct FlightDetailView: View {
         // The camera follows the aircraft, never the route: a route or track loading doesn't move it.
         .onChange(of: model.hex, initial: true) { centreOnAircraft() }
         .onChange(of: model.flight != nil) { if centredHex != model.hex { centreOnAircraft() } }
+        #if DEBUG
+        // FLIGHTDESK_UI_FRAME=whole presses Show Whole Flight once the track has had time to load.
+        .task(id: model.hex) {
+            guard ProcessInfo.processInfo.environment["FLIGHTDESK_UI_FRAME"] == "whole" else { return }
+            try? await Task.sleep(for: .seconds(12))
+            frameFlight()
+        }
+        #endif
     }
 
     #if os(macOS)
@@ -606,6 +621,7 @@ struct FlightDetailView: View {
     private var map: some View {
         FlightDetailMap(model: model, camera: $camera, latitudeSpan: $latitudeSpan, visibleCamera: $visibleCamera)
             .overlay(alignment: .topTrailing) { mapControls.padding(10) }
+            .onChange(of: visibleCamera?.distance) { _, d in if let d { onDistanceChange?(d) } }
     }
 
     private var sidebar: some View {
@@ -662,6 +678,9 @@ struct FlightDetailView: View {
         }
         if centredHex != nil, let current = visibleCamera {
             setCamera(.camera(MapCamera(centerCoordinate: f.geoPoint.coordinate, distance: current.distance)))
+        } else if centredHex == nil, let startDistance {
+            // Opening: the same scale as the map it was opened from, centred on the aircraft.
+            camera = .camera(MapCamera(centerCoordinate: f.geoPoint.coordinate, distance: startDistance))
         } else {
             move(to: DetailCamera.localRegion(around: f.geoPoint, radiusNM: model.radiusNM))
         }
@@ -680,7 +699,7 @@ struct FlightDetailView: View {
                FlightService.gcDistance(observer.lat, observer.lon, f.lat, f.lon) < 300 {
                 points.append(observer)
             }
-            points += model.history.map(\.point)
+            points += model.flownTrack.map(\.point)
         } else if let observer = observerPoint() {
             points.append(observer)
         }
@@ -729,6 +748,7 @@ private struct FlightDetailMap: View {
     @Binding var latitudeSpan: Double
     @Binding var visibleCamera: MapCamera?
     @Environment(\.openFlightDetail) private var openFlight
+    @Environment(\.colorScheme) private var scheme
     private let observer = observerPoint()
     /// The visible region and map size, for label placement.
     @State private var region: MKCoordinateRegion?
@@ -760,15 +780,10 @@ private struct FlightDetailMap: View {
                     .annotationTitles(.hidden)
                 }
             }
-            // The route still to fly: bold accent dashes over a solid dark casing, so it reads on
-            // any map style. Lighter when the destination is only an estimate.
-            ForEach(Array(model.remainingLines.enumerated()), id: \.offset) { _, line in
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.4), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor.opacity(model.destinationEstimated ? 0.65 : 1),
-                            style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round, dash: [6, 8]))
-            }
+            // The runway in use (and on final its centreline), under the path that runs along it.
+            RunwayHighlightContent(highlight: model.runwayHighlight)
+            // Origin link, route ahead and the altitude-coloured flown track (shared with the iPhone map).
+            FlightPathContent(overlay: model.pathOverlay, scheme: scheme)
             // Waypoints of the route reported over ACARS, labelled when there's room.
             if detail >= .icons {
                 ForEach(model.waypointMarks) { w in
@@ -778,40 +793,8 @@ private struct FlightDetailMap: View {
                     .annotationTitles(.hidden)
                 }
             }
-            // Route unknown: a thin dotted vector along the current heading (about 10 minutes ahead).
-            ForEach(Array(model.headingLines.enumerated()), id: \.offset) { _, line in
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor.opacity(0.9), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [0.5, 5]))
-            }
-            // The runway being used, and on final its extended centreline: under the track, which runs along them.
-            if model.runwayHighlight.centreline.count > 1 {
-                MapPolyline(coordinates: model.runwayHighlight.centreline.map(\.coordinate))
-                    .stroke(Color.primary.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-            }
-            if model.runwayHighlight.runway.count > 1 {
-                MapPolyline(coordinates: model.runwayHighlight.runway.map(\.coordinate))
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 9, lineCap: .butt))
-                MapPolyline(coordinates: model.runwayHighlight.runway.map(\.coordinate))
-                    .stroke(Color(white: 0.25), style: StrokeStyle(lineWidth: 6, lineCap: .butt))
-            }
-            // A dark casing under the flown track keeps it legible over any terrain.
-            ForEach(Array(model.flownLines.enumerated()), id: \.offset) { _, line in
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.25), style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-            }
-            if let f = model.flight, let r = f.route {
-                airport(r.from, role: "Departure")
-                if let s = f.pathSituation, let to = s.newDestination {
-                    airport(r.to, role: "Scheduled destination", struck: true)
-                    if to.code != r.from.code { airport(to, role: s.headline) }
-                } else {
-                    airport(r.to, role: model.destinationEstimated ? "Estimated destination" : "Destination")
-                }
-            } else if let origin = model.departedFrom {
-                airport(origin, role: "Departure")
-            }
+            FlightAirportsContent(flight: model.flight, departedFrom: model.departedFrom,
+                                  destinationEstimated: model.destinationEstimated)
             if detail >= .icons {
                 ForEach(model.nearby) { other in
                     Annotation("", coordinate: other.geoPoint.coordinate, anchor: .center) {
@@ -889,30 +872,6 @@ private struct FlightDetailMap: View {
         var next = MapLabelLayout.labelled(items, in: viewport, pinned: model.flight?.id, prefer: labelled)
         if let id = model.flight?.id { next.remove(id) }
         if next != labelled { labelled = next }
-    }
-
-    /// An airport marker; `struck` marks a scheduled destination the flight is no longer heading for.
-    private func airport(_ a: Airport, role: String, struck: Bool = false) -> some MapContent {
-        Annotation("", coordinate: a.geoPoint.coordinate, anchor: .center) {
-            VStack(spacing: 2) {
-                Circle()
-                    .fill(Color.platformBackground)
-                    .frame(width: 10, height: 10)
-                    .overlay(Circle().stroke(Color.primary, lineWidth: 2.5))
-                Text(a.code)
-                    .font(.system(size: 11, weight: .bold))
-                    .strikethrough(struck)
-                    .foregroundStyle(.primary)
-                    .shadow(color: Color.platformBackground, radius: 1.5)
-                    .shadow(color: Color.platformBackground, radius: 1.5)
-            }
-            .opacity(struck ? 0.55 : 1)
-            // Keep the dot (not the label) on the coordinate.
-            .offset(y: 8)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(role) airport, \(a.code), \(a.city)")
-        }
-        .annotationTitles(.hidden)
     }
 }
 

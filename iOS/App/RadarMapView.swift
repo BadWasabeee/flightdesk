@@ -4,7 +4,8 @@
 // at most pans it out from under the sheet, never zooms.
 //
 // MapKit rules learned on the Mac: no MapCircle (a polygon instead), no repeated consecutive
-// vertices, no geodesic contours, and lines split at the antimeridian.
+// vertices, no geodesic contours, and lines split at the antimeridian. The flight's path is drawn
+// by the shared `FlightPathContent` (App/FlightPathMapContent.swift), as on the Mac.
 
 import Combine
 import MapKit
@@ -51,8 +52,11 @@ struct RadarMapView: View {
         return Map(position: $camera, interactionModes: [.pan, .zoom, .rotate]) {
             if let observer { searchArea(observer) }
             if let selected {
-                if let detail { detailPaths(detail) } else { radarPaths(selected) }
-                airports(for: detail?.flight ?? selected, detail: detail)
+                if let detail { detailPaths(detail, marker: selected.geoPoint) } else {
+                    FlightPathContent(overlay: radar.pathOverlay(for: selected), scheme: scheme)
+                }
+                FlightAirportsContent(flight: detail?.flight ?? selected, departedFrom: detail?.departedFrom,
+                                      destinationEstimated: detail?.destinationEstimated ?? false)
             }
             ForEach(radar.flights.filter { $0.id != selected?.id }) { aircraft($0, selected: false) }
             if let selected { aircraft(selected, selected: true) }
@@ -82,6 +86,7 @@ struct RadarMapView: View {
             relabel()
             reveal(id)
         }
+        .onChange(of: radar.selected != nil) { _, known in if known { reveal(radar.selection) } }
         .onReceive(router.mapCommands) { command in
             switch command {
             case .wholeFlight: frameFlight()
@@ -122,65 +127,12 @@ struct RadarMapView: View {
         .annotationTitles(.hidden)
     }
 
-    /// The selected aircraft without a detail open: its recorded track and live trail, and dashes
-    /// along the route ahead (as the Mac radar draws it).
+    /// With the detail open: the detail's path (as its Mac map draws it), ending at the aircraft
+    /// marker's position, the runway highlight and the ACARS waypoints.
     @MapContentBuilder
-    private func radarPaths(_ f: Flight) -> some MapContent {
-        ForEach(Array(RouteGeometry.antimeridianSafe(aheadPath(of: f)).enumerated()), id: \.offset) { _, line in
-            if line.count > 1 {
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.3), style: StrokeStyle(lineWidth: 5, lineCap: .round, dash: [7, 7]))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor.opacity(0.75), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [7, 7]))
-            }
-        }
-        let flown = FlightMath.removingRepeats(radar.tracks[f.id, default: []] + radar.trail + [f.geoPoint])
-        ForEach(Array(RouteGeometry.antimeridianSafe(flown).enumerated()), id: \.offset) { _, line in
-            if line.count > 1 {
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.3), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-            }
-        }
-    }
-
-    /// With the detail open: the detail's own paths (recorded track, ACARS route, runway), as its Mac map draws them.
-    @MapContentBuilder
-    private func detailPaths(_ d: FlightDetailModel) -> some MapContent {
-        ForEach(Array(d.remainingLines.enumerated()), id: \.offset) { _, line in
-            if line.count > 1 {
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.4), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor.opacity(d.destinationEstimated ? 0.65 : 1),
-                            style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round, dash: [6, 8]))
-            }
-        }
-        ForEach(Array(d.headingLines.enumerated()), id: \.offset) { _, line in
-            if line.count > 1 {
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor.opacity(0.9), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [0.5, 5]))
-            }
-        }
-        if d.runwayHighlight.centreline.count > 1 {
-            MapPolyline(coordinates: d.runwayHighlight.centreline.map(\.coordinate))
-                .stroke(Color.primary.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-        }
-        if d.runwayHighlight.runway.count > 1 {
-            MapPolyline(coordinates: d.runwayHighlight.runway.map(\.coordinate))
-                .stroke(Color.white, style: StrokeStyle(lineWidth: 9, lineCap: .butt))
-            MapPolyline(coordinates: d.runwayHighlight.runway.map(\.coordinate))
-                .stroke(Color(white: 0.25), style: StrokeStyle(lineWidth: 6, lineCap: .butt))
-        }
-        ForEach(Array(d.flownLines.enumerated()), id: \.offset) { _, line in
-            if line.count > 1 {
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.black.opacity(0.25), style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: line.map(\.coordinate))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-            }
-        }
+    private func detailPaths(_ d: FlightDetailModel, marker: GeoPoint) -> some MapContent {
+        RunwayHighlightContent(highlight: d.runwayHighlight)
+        FlightPathContent(overlay: d.pathOverlay(marker: marker), scheme: scheme)
         if DetailFormat.MapDetail(latitudeSpan: region?.span.latitudeDelta ?? 180) == .labelled {
             ForEach(d.waypointMarks) { w in
                 Annotation("", coordinate: w.point.coordinate, anchor: .center) {
@@ -189,45 +141,6 @@ struct RadarMapView: View {
                 .annotationTitles(.hidden)
             }
         }
-    }
-
-    /// Origin and destination (a diversion strikes the scheduled destination through).
-    @MapContentBuilder
-    private func airports(for f: Flight, detail: FlightDetailModel?) -> some MapContent {
-        if let r = f.route {
-            airport(r.from, role: "Departure")
-            if let s = f.pathSituation, let to = s.newDestination {
-                airport(r.to, role: "Scheduled destination", struck: true)
-                if to.code != r.from.code { airport(to, role: s.headline) }
-            } else {
-                airport(r.to, role: detail?.destinationEstimated == true ? "Estimated destination" : "Destination")
-            }
-        } else if let origin = detail?.departedFrom {
-            airport(origin, role: "Departure")
-        }
-    }
-
-    private func airport(_ a: Airport, role: String, struck: Bool = false) -> some MapContent {
-        Annotation("", coordinate: a.geoPoint.coordinate, anchor: .center) {
-            VStack(spacing: 2) {
-                Circle()
-                    .fill(Color.platformBackground)
-                    .frame(width: 11, height: 11)
-                    .overlay(Circle().stroke(Color.accentColor, lineWidth: 2.5))
-                Text(a.code)
-                    .font(.system(size: 12, weight: .bold))
-                    .strikethrough(struck)
-                    .foregroundStyle(.primary)
-                    .shadow(color: Color.platformBackground, radius: 1.5)
-                    .shadow(color: Color.platformBackground, radius: 1.5)
-            }
-            .opacity(struck ? 0.55 : 1)
-            .offset(y: 8)
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(role) airport, \(a.code)\(a.city.isEmpty ? "" : ", \(a.city)")")
-        }
-        .annotationTitles(.hidden)
     }
 
     private func aircraft(_ f: Flight, selected: Bool) -> some MapContent {
@@ -240,17 +153,6 @@ struct RadarMapView: View {
                 .accessibilityAction { router.showFlight(hex: f.id, snapshot: f) }
         }
         .annotationTitles(.hidden)
-    }
-
-    /// The route ahead: along the decoded ACARS route when one is known (not while diverting),
-    /// else a great circle to the destination.
-    private func aheadPath(of f: Flight) -> [GeoPoint] {
-        if let route = radar.acarsRoutes[f.id], f.pathSituation?.newDestination == nil,
-           let plan = route.plan(aircraft: f.geoPoint, origin: f.route?.from.geoPoint, destination: f.route?.to.geoPoint) {
-            return FlightMath.removingRepeats(plan.remaining)
-        }
-        guard f.route != nil, let to = f.destination else { return [] }
-        return FlightMath.removingRepeats(FlightMath.greatCircle(from: f.geoPoint, to: to.geoPoint))
     }
 
     // MARK: Controls
@@ -296,9 +198,12 @@ struct RadarMapView: View {
                            latitudeDelta: r.span.latitudeDelta, longitudeDelta: r.span.longitudeDelta, obscuredBottom: obscured)
     }
 
-    /// Pans (keeping the zoom) to a newly selected aircraft when it's off screen or under the sheet.
+    /// Pans (keeping the zoom) to a newly selected aircraft when it's off screen or under the sheet,
+    /// including one outside the search radius (opened from a link or notification) once its
+    /// detail has a position.
     private func reveal(_ id: Flight.ID?) {
-        guard let id, let f = radar.flights.first(where: { $0.id == id }), let r = region,
+        guard let id, let f = radar.flights.first(where: { $0.id == id }) ?? radar.selected.flatMap({ $0.id == id ? $0 : nil }),
+              let r = region,
               let center = MapReveal.center(revealing: f.geoPoint, in: viewport(r)) else { return }
         move(MKCoordinateRegion(center: center.coordinate, span: r.span))
     }
@@ -323,7 +228,7 @@ struct RadarMapView: View {
     /// (only when asked: long-haul routes never zoom the map out by themselves).
     private func frameFlight() {
         guard let d = detail, let f = d.flight else { return }
-        var points = [f.geoPoint] + d.plannedPath + d.history.map(\.point)
+        var points = [f.geoPoint] + d.plannedPath + d.flownTrack.map(\.point)
         if let origin = d.departedFrom { points.append(origin.geoPoint) }
         if f.route == nil, let observer, FlightService.gcDistance(observer.lat, observer.lon, f.lat, f.lon) < 300 {
             points.append(observer)

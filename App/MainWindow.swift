@@ -3,7 +3,7 @@ import Combine
 import MapKit
 import SwiftUI
 
-/// The app's main window: nearby aircraft in a sidebar, a live map and an inspector, or the full
+/// The app's main window: nearby aircraft in a sidebar and a live map, or the full
 /// detail of one flight in place of the map, or Settings. The window is created when first shown
 /// and released when closed (its frame is autosaved). Flight details and Settings opened anywhere
 /// in the app come here.

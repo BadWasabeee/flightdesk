@@ -111,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         #if DEBUG
         runSnapshotIfRequested()
+        runUIDebugIfRequested()
         #endif
     }
 
@@ -455,6 +456,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 .padding(20)
                 .environment(\.colorScheme, scheme), to: "\(dir)/approach-panel.png")
             NSApp.terminate(nil)
+        }
+    }
+
+    /// FLIGHTDESK_UI_SCHEME=light|dark forces the app's appearance; FLIGHTDESK_UI_OPEN=<hex> opens
+    /// that aircraft's detail in the main window once the app is up (for checking the map by eye).
+    private func runUIDebugIfRequested() {
+        let env = ProcessInfo.processInfo.environment
+        switch env["FLIGHTDESK_UI_SCHEME"] {
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        default: break
+        }
+        guard let hex = env["FLIGHTDESK_UI_OPEN"].flatMap({ AircraftID.hex($0) }) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.mainWindow.showDetail(hex: hex, snapshot: nil)
         }
     }
 

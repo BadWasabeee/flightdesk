@@ -36,10 +36,13 @@ final class RadarModel: ObservableObject {
     /// The selected aircraft; keeps its last known state after it leaves the radius.
     @Published private(set) var selected: Flight?
     /// Live positions of the selected aircraft since it was selected, oldest first.
-    @Published private(set) var trail: [GeoPoint] = []
+    @Published private(set) var trail: [TimedPoint] = [] { didSet { rebuildSelectedTrack() } }
     /// Recorded tracks by hex, oldest point first. Only the selected aircraft's is fetched (the
     /// OpenSky anonymous quota is small), at most once per selection.
-    @Published private(set) var tracks: [String: [GeoPoint]] = [:]
+    @Published private(set) var tracks: [String: [TimedPoint]] = [:] { didSet { rebuildSelectedTrack() } }
+    /// The selected aircraft's best flown track (its recorded track and live trail merged and
+    /// cleaned up, see `FlightPath.bestTrack`), cached for the map.
+    private(set) var selectedTrack: [TimedPoint] = []
     /// Runway phases of flights below `ApproachAnalyzer.listCeilingFt`, by hex, worked out once per
     /// fetch (not per dead-reckoned frame).
     @Published private(set) var runwayPhases: [String: RunwayPhase] = [:]
@@ -67,6 +70,10 @@ final class RadarModel: ObservableObject {
 
     /// The map's last camera region, kept so the map comes back where it was after a detail.
     var mapRegion: MKCoordinateRegion?
+    /// The radar map's last camera distance (its scale): a detail opened from it starts at the same scale.
+    var mapDistance: Double?
+    /// The open detail map's camera distance, so switching to another plane keeps the zoom.
+    var detailDistance: Double?
     /// Location and radius the map was last framed for.
     var framedKey: String?
 
@@ -185,13 +192,30 @@ final class RadarModel: ObservableObject {
                                                 phase: ApproachAnalyzer.listPhase)
             runwayPhasesTime = liveTime
             if phases != runwayPhases { runwayPhases = phases }
-            if let id = selection, let f = fresh.first(where: { $0.id == id }), trail.last != f.geoPoint {
-                trail = Array((trail + [f.geoPoint]).suffix(Self.trailLimit))
+            if let id = selection, let f = fresh.first(where: { $0.id == id }), trail.last?.point != f.geoPoint {
+                trail = Array((trail + [TimedPoint(point: f.geoPoint, time: liveTime, altitudeFt: Double(f.altitude))]).suffix(Self.trailLimit))
             }
         } catch {
             feed = .offline
         }
         publish()
+    }
+
+    private func rebuildSelectedTrack() {
+        selectedTrack = selection.map { FlightPath.bestTrack(history: tracks[$0] ?? [], live: trail) } ?? []
+    }
+
+    /// The selected aircraft's path for the radar map (no detail open), drawn like the detail's:
+    /// the flown track ending at `f` (where the map draws it) and the route ahead from there, along
+    /// its decoded ACARS route when a detail decoded one.
+    func pathOverlay(for f: Flight) -> FlightPathOverlay {
+        let plan = acarsRoutes[f.id].flatMap {
+            $0.plan(aircraft: f.geoPoint, origin: f.route?.from.geoPoint, destination: f.route?.to.geoPoint)
+        }
+        let live = TimedPoint(point: f.geoPoint, time: Date(), altitudeFt: Double(f.altitude))
+        return FlightPathOverlay.make(track: f.id == selection ? selectedTrack : [], live: live,
+                                      origin: f.route?.from.geoPoint,
+                                      ahead: FlightPath.ahead(from: f.geoPoint, flight: f, plan: plan), liveTrack: f.track)
     }
 
     /// Remembers route and aircraft details from the store's enriched flights.
@@ -202,7 +226,7 @@ final class RadarModel: ObservableObject {
 
     private func selectionChanged() {
         selected = flights.first { $0.id == selection } ?? (selection != nil && selection == detail?.hex ? detailFlight : nil)
-        trail = live.first { $0.id == selection }.map { [$0.geoPoint] } ?? []
+        trail = live.first { $0.id == selection }.map { [TimedPoint(point: $0.geoPoint, time: liveTime, altitudeFt: Double($0.altitude))] } ?? []
         // Picking another aircraft in the list while a detail is open switches the detail to it.
         if let id = selection, detail != nil, id != detail?.hex { showDetail(hex: id, snapshot: nil) }
         lookUpSelection()
@@ -222,7 +246,7 @@ final class RadarModel: ObservableObject {
             guard let self, !Task.isCancelled else { return }
             self.trackTask = nil
             guard let track, self.selection == id else { return }
-            self.tracks[id] = track.points.map(\.point)
+            self.tracks[id] = track.points
             // The track's departure airport can correct the route: here, and (shared) everywhere else.
             let scheduled = await LookupCache.shared.cachedRoute(f.callsign)
             await FlightService.learnRoute(from: track, for: f, scheduled: scheduled)
@@ -316,6 +340,7 @@ final class RadarModel: ObservableObject {
         acarsRouteSubscription = nil
         self.detail = nil
         detailFlight = nil
+        detailDistance = nil
         loadSelectedTrack()
     }
 
