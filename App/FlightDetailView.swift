@@ -83,7 +83,6 @@ final class FlightDetailModel: ObservableObject {
     let radiusNM: Int
     private let includeGA: Bool
 
-    private static let pollInterval: Duration = .seconds(8)
     /// A full per-aircraft report has been received (extras like the build year are known).
     private var hadFullReport = false
     private static let nearbyInterval: Duration = .seconds(15)
@@ -142,7 +141,8 @@ final class FlightDetailModel: ObservableObject {
     /// Starts polling. Safe to call repeatedly.
     func start() {
         guard tasks.isEmpty else { return }
-        tasks.append(Self.loop(every: Self.pollInterval) { [weak self] in await self?.poll() != nil })
+        // Paced while a rationed feed (adsb.lol) answers; see `FlightDetailService.pollInterval`.
+        tasks.append(Self.loop(every: { .seconds(FlightDetailService.pollInterval()) }) { [weak self] in await self?.poll() != nil })
         tasks.append(Self.loop(every: Self.nearbyInterval) { [weak self] in await self?.pollNearby() != nil })
         tasks.append(Self.loop(every: Self.historyInterval, delay: .seconds(1)) { [weak self] in await self?.pollHistory() != nil })
         tasks.append(Self.loop(every: Self.acarsInterval, delay: .seconds(3)) { [weak self] in await self?.pollAcars() != nil })
@@ -161,11 +161,17 @@ final class FlightDetailModel: ObservableObject {
     /// Runs `body` repeatedly until cancelled or until it returns false (the model is gone).
     private static func loop(every interval: Duration, delay: Duration? = nil,
                              _ body: @escaping @MainActor () async -> Bool) -> Task<Void, Never> {
+        loop(every: { interval }, delay: delay, body)
+    }
+
+    /// Like `loop(every:delay:_:)`, asking for the interval before each wait.
+    private static func loop(every interval: @escaping @MainActor () -> Duration, delay: Duration? = nil,
+                             _ body: @escaping @MainActor () async -> Bool) -> Task<Void, Never> {
         Task { @MainActor in
             if let delay { try? await Task.sleep(for: delay) }
             while !Task.isCancelled {
                 guard await body() else { return }
-                try? await Task.sleep(for: interval)
+                try? await Task.sleep(for: interval())
             }
         }
     }
@@ -201,7 +207,8 @@ final class FlightDetailModel: ObservableObject {
     private func pollNearby() async {
         guard let loc = Shared.location,
               let list = try? await FlightService.nearby(lat: loc.lat, lon: loc.lon, radiusNM: radiusNM,
-                                                         includeGA: includeGA, limit: 250, enrich: 0),
+                                                         includeGA: includeGA, limit: 250, enrich: 0,
+                                                         use: .interactive),
               !Task.isCancelled else { return }
         nearby = list.filter { $0.id != hex }
     }

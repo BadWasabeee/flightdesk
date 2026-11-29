@@ -22,3 +22,9 @@ jobs:
         run: |
           xcodebuild -project FlightDesk.xcodeproj -scheme FlightDeskiOS -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM=CI0000000 build
+      - name: Build the App Store configuration (unsigned)
+        run: |
+          xcodebuild -project FlightDesk.xcodeproj -scheme FlightDesk -configuration AppStore -destination 'generic/platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM=CI0000000 build
+          xcodebuild -project FlightDesk.xcodeproj -scheme FlightDeskiOS -configuration AppStore -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM=CI0000000 build

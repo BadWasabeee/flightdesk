@@ -60,14 +60,112 @@ struct PlaneAlertEntry: Equatable, Sendable {
     let icaoType: String        // e.g. "C17"
     let group: String           // `#CMPG`: Mil, Gov, Pol or Civ
     let tags: [String]
-    let category: String        // e.g. "USAF", "Historic", "Police Forces"
+    let category: String        // e.g. "USAF", "Historic", "Police Forces" (raw; see `displayCategory`)
+
+    /// The category as FlightDesk shows it: a neutral name, or the group's title when the
+    /// category isn't known (see `PlaneAlertCategory`).
+    var displayCategory: String { PlaneAlertCategory.label(category: category, group: group) }
+}
+
+/// Neutral display names for plane-alert-db categories. The community list names many categories
+/// with in-jokes ("Toy Soldiers", "Dictator Alert", "Climate Crisis"); FlightDesk never shows those
+/// names, in any build. Settings still stores the raw names, so choices keep working as names here
+/// change. A category added to the list later (not in `displayNames`) is shown under its group
+/// (Military, Government, Police, Civil) in alerts and the logbook, and under "Other" in Settings,
+/// until it's added here.
+enum PlaneAlertCategory {
+    /// Raw category (lowercased) → display name.
+    static let displayNames: [String: String] = [
+        "usaf": "US Air Force",
+        "other air forces": "Air Forces",
+        "toy soldiers": "Army Aviation",
+        "police forces": "Police",
+        "uk national police air service": "Police",
+        "flying doctors": "Air Ambulance",
+        "oxcart": "Surveillance & Reconnaissance",
+        "distinctive": "Distinctive",
+        "united states navy": "US Navy",
+        "historic": "Historic",
+        "as seen on tv": "Corporate",
+        "coastguard": "Coast Guard",
+        "gaf": "German Air Force",
+        "jump johnny jump": "Skydiving",
+        "perfectly serviceable aircraft": "Skydiving",
+        "aerial firefighter": "Firefighting",
+        "fire fighting": "Firefighting",
+        "hired gun": "Defense Contractors",
+        "papers please": "Border & Immigration",
+        "dictator alert": "Government",
+        "governments": "Government",
+        "united states marine corps": "US Marine Corps",
+        "gunship": "Attack Aircraft",
+        "joe cool": "Private Sport & Vintage",
+        "uav": "Drones",
+        "raf": "Royal Air Force",
+        "ptolemy would be proud": "Aerial Survey",
+        "dogs with jobs": "Working Aircraft",
+        "climate crisis": "Large Private Jets",
+        "special forces": "Special Forces",
+        "zoomies": "Fighter Jets",
+        "you came here in that thing?": "Unusual Aircraft",
+        "big hello": "Heavy-Lift Helicopters",
+        "vanity plate": "Custom Registrations",
+        "army air corps": "Army Air Corps",
+        "royal navy fleet air arm": "Royal Navy",
+        "other navies": "Navies",
+        "aerobatic teams": "Aerobatic Teams",
+        "da comrade": "Soviet-Era Aircraft",
+        "don't you know who i am?": "Notable Owners",
+        "oligarch": "Notable Owners",
+        "watch me fly": "Flight Training",
+        "bizjets": "Business Jets",
+        "pia": "Business Jets",
+        "ukraine": "Ukraine",
+        "quango": "International Organizations",
+        "jesus he knows me": "Religious Organizations",
+        "football": "Sports Teams",
+        "nuclear": "Nuclear Security",
+        "cap": "Civil Air Patrol",
+        "head of state": "Head of State",
+        "gas bags": "Balloons & Airships",
+        "royal aircraft": "Royal Flights",
+        "radiohead": "Special Mission",
+    ]
+
+    /// Settings' heading for categories without a display name yet.
+    static let other = "Other"
+
+    /// The neutral name for a raw category, or nil when it's empty or not known.
+    static func displayName(_ raw: String) -> String? {
+        let key = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        // Typographic apostrophes in case the list changes them.
+        return displayNames[key] ?? displayNames[key.replacingOccurrences(of: "\u{2019}", with: "'")]
+    }
+
+    /// What an alert or the logbook calls an aircraft's category: its neutral name, else its
+    /// group's title, else a generic label.
+    static func label(category: String, group: String) -> String {
+        if let name = displayName(category) { return name }
+        let g = group.trimmingCharacters(in: .whitespaces)
+        return PlaneAlertDB.groups.contains(g) ? PlaneAlertDB.groupTitle(g) : "Interesting aircraft"
+    }
+
+    /// The logbook's "Category" line: group and category, without repeating a name.
+    static func summary(category: String, group: String) -> String {
+        let g = group.isEmpty ? "" : PlaneAlertDB.groupTitle(group)
+        let c = displayName(category) ?? ""
+        return (c.isEmpty || c == g ? [g] : [g, c]).filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 }
 
 /// The plane-alert-db list indexed by ICAO hex.
 struct PlaneAlertDB: Equatable, Sendable {
     let entries: [String: PlaneAlertEntry]
-    /// Category names with how many aircraft carry them, most common first.
+    /// Raw category names with how many aircraft carry them, most common first.
     let categories: [(name: String, count: Int)]
+    /// Categories as Settings lists them: each neutral display name (`PlaneAlertCategory`) with the
+    /// raw categories it covers and their aircraft count, most common first; "Other" last.
+    let displayCategories: [(name: String, count: Int, raw: [String])]
     /// `#CMPG` group codes with counts.
     let groupCounts: [String: Int]
 
@@ -116,6 +214,22 @@ struct PlaneAlertDB: Equatable, Sendable {
         self.groupCounts = groupCounts
         categories = catCounts.map { (name: $0.key, count: $0.value) }
             .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+        displayCategories = Self.displayGroups(categories)
+    }
+
+    /// Raw categories merged under their display names (see `displayCategories`).
+    static func displayGroups(_ categories: [(name: String, count: Int)]) -> [(name: String, count: Int, raw: [String])] {
+        var byName: [String: (count: Int, raw: [String])] = [:]
+        for c in categories {
+            let name = PlaneAlertCategory.displayName(c.name) ?? PlaneAlertCategory.other
+            byName[name, default: (0, [])].count += c.count
+            byName[name, default: (0, [])].raw.append(c.name)
+        }
+        return byName.map { (name: $0.key, count: $0.value.count, raw: $0.value.raw.sorted()) }
+            .sorted { a, b in
+                if (a.name == PlaneAlertCategory.other) != (b.name == PlaneAlertCategory.other) { return b.name == PlaneAlertCategory.other }
+                return a.count != b.count ? a.count > b.count : a.name < b.name
+            }
     }
 
     subscript(hex: String) -> PlaneAlertEntry? { entries[hex.lowercased()] }
@@ -346,7 +460,7 @@ enum SpotterEngine {
             case .interesting:
                 if let e = entry {
                     if settings.interestingGroups.contains(e.group) { label = PlaneAlertDB.groupTitle(e.group) }
-                    else if settings.interestingCategories.contains(e.category) { label = e.category }
+                    else if settings.interestingCategories.contains(e.category) { label = e.displayCategory }
                     else { label = nil }
                 } else { label = nil }
             case .heavy:

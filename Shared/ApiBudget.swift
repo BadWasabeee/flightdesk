@@ -142,10 +142,21 @@ enum ApiBudget {
         return load().counts
     }
 
-    /// When a paused service may be used again, or nil if it's available.
+    /// When a paused service may be used again, or nil if it's available. A service is paused
+    /// after a rate limit, and also once today's own count reaches its allowance minus the reserve
+    /// (`allowanceUsedUntil`), in case the service never says it's close.
     static func pausedUntil(_ service: ApiService) -> Date? {
         lock.lock(); defer { lock.unlock() }
-        return load().pausedUntil[service]
+        let s = load()
+        return [s.pausedUntil[service], allowanceUsedUntil(service, counts: s.counts)].compactMap { $0 }.max()
+    }
+
+    /// The start of tomorrow when today's requests to `service` have used its daily allowance
+    /// (less the reserve), else nil.
+    static func allowanceUsedUntil(_ service: ApiService, counts: [ApiService: Int],
+                                   now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        guard let limit = service.dailyLimit, (counts[service] ?? 0) >= limit - service.reserve else { return nil }
+        return calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
     }
 
     static func isAvailable(_ service: ApiService) -> Bool { pausedUntil(service) == nil }

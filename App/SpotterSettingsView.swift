@@ -205,8 +205,9 @@ struct SpotterSettingsView: View {
         }
         if let db = alerts.database {
             DisclosureGroup(isExpanded: $showCategories) {
-                ForEach(db.categories, id: \.name) { c in
-                    Toggle(isOn: member(\.interestingCategories, c.name)) {
+                // Neutral names (see `PlaneAlertCategory`); each covers one or more of the list's categories.
+                ForEach(db.displayCategories, id: \.name) { c in
+                    Toggle(isOn: members(\.interestingCategories, c.raw)) {
                         HStack {
                             Text(c.name)
                             Spacer()
@@ -218,7 +219,8 @@ struct SpotterSettingsView: View {
                     #endif
                 }
             } label: {
-                let n = alerts.settings.interestingCategories.count
+                let chosen = alerts.settings.interestingCategories
+                let n = db.displayCategories.filter { !chosen.isDisjoint(with: $0.raw) }.count
                 Text(n == 0 ? "More categories" : "More categories · \(n) selected")
             }
             .padding(.leading, SettingsMetrics.indent)
@@ -379,6 +381,15 @@ struct SpotterSettingsView: View {
             get: { alerts.settings[keyPath: path].contains(value) },
             set: { on in
                 if on { alerts.settings[keyPath: path].insert(value) } else { alerts.settings[keyPath: path].remove(value) }
+            })
+    }
+
+    /// On when any of `values` is in the set; turning it on or off adds or removes all of them.
+    private func members(_ path: WritableKeyPath<SpotterSettings, Set<String>>, _ values: [String]) -> Binding<Bool> {
+        Binding(
+            get: { !alerts.settings[keyPath: path].isDisjoint(with: values) },
+            set: { on in
+                if on { alerts.settings[keyPath: path].formUnion(values) } else { alerts.settings[keyPath: path].subtract(values) }
             })
     }
 

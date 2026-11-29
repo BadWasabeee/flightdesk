@@ -1,0 +1,17 @@
+// Copy to Config/Local.xcconfig (git-ignored) and fill in. ./build.sh creates a minimal one with
+// your team on first run. Never commit the real file.
+
+// Your Team ID (Xcode › Settings › Accounts, or developer.apple.com › Membership).
+DEVELOPMENT_TEAM = ABCDE12345
+
+// Debug and Release builds (./build.sh). Anything reverse-DNS you control; "local" is fine for
+// building just for yourself.
+BUNDLE_ID_PREFIX = local
+
+// App Store builds (./build.sh --archive / --upload): your own reverse-DNS prefix. This gives
+//   com.example.flightdesk              Mac and iPhone app (one Universal Purchase)
+//   com.example.flightdesk.widget       Mac widget
+//   com.example.flightdesk.ios.widget   iPhone widget
+//   <TeamID>.com.example.flightdesk     Mac App Group
+//   group.com.example.flightdesk        iPhone App Group
+APPSTORE_BUNDLE_ID_PREFIX = com.example

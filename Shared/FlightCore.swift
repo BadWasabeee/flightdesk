@@ -562,15 +562,16 @@ enum FlightService {
     /// and a route checked against the live position, any cached recorded track and any stored
     /// route correction (see `verifiedRoute`), plus any diversion or return.
     static func nearby(lat: Double, lon: Double, radiusNM: Int, includeGA: Bool,
-                       limit: Int = 12, enrich: Int = 10) async throws -> [Flight] {
-        try await nearbyResult(lat: lat, lon: lon, radiusNM: radiusNM, includeGA: includeGA, limit: limit, enrich: enrich).flights
+                       limit: Int = 12, enrich: Int = 10, use: FeedPacing.Use = .ambient) async throws -> [Flight] {
+        try await nearbyResult(lat: lat, lon: lon, radiusNM: radiusNM, includeGA: includeGA,
+                               limit: limit, enrich: enrich, use: use).flights
     }
 
     /// What `nearby` shows, plus how many aircraft are really in range, when the data is from and
     /// whether the feeds are resting (see `NearbyResult`).
     static func nearbyResult(lat: Double, lon: Double, radiusNM: Int, includeGA: Bool,
-                             limit: Int = 12, enrich: Int = 10) async throws -> NearbyResult {
-        let all = try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM)
+                             limit: Int = 12, enrich: Int = 10, use: FeedPacing.Use = .ambient) async throws -> NearbyResult {
+        let all = try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM, use: use)
         let inRange = all.flights
             .filter { includeGA || $0.looksLikeAirline }
             .sorted { $0.distance < $1.distance }
@@ -598,8 +599,8 @@ enum FlightService {
     }
 
     /// Every aircraft within the radius, nearest first (see `allNearbyResult`).
-    static func allNearby(lat: Double, lon: Double, radiusNM: Int) async throws -> [Flight] {
-        try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM).flights
+    static func allNearby(lat: Double, lon: Double, radiusNM: Int, use: FeedPacing.Use = .ambient) async throws -> [Flight] {
+        try await allNearbyResult(lat: lat, lon: lon, radiusNM: radiusNM, use: use).flights
     }
 
     /// Every aircraft within the radius, nearest first: from the user's own receiver when enabled,
@@ -607,13 +608,17 @@ enum FlightService {
     /// between the app and the widget for a few seconds so they don't download the same thing twice.
     /// When every source fails, the last list for the area (up to 10 minutes old) is returned with
     /// its real time, and `restingUntil` set if the feeds are rate limited.
-    static func allNearbyResult(lat: Double, lon: Double, radiusNM: Int) async throws -> NearbyResult {
+    ///
+    /// A list from a feed with a daily allowance (adsb.lol) is reused for longer, depending on `use`
+    /// and how much of today's allowance is left (see `FeedPacing`).
+    static func allNearbyResult(lat: Double, lon: Double, radiusNM: Int, use: FeedPacing.Use = .ambient) async throws -> NearbyResult {
         let receiver = ReceiverSettings.current
         // Privacy: only a coarse position (2 decimals ≈ 1 km) ever leaves the Mac; the receiver gets none.
         // The source mode is part of the key so a source switch takes effect at once and
         // "receiver only" never shows a list from the internet.
-        let key = String(format: "%.2f,%.2f,%d", lat, lon, radiusNM) + receiver.cacheTag
-        if let cached = NearbyCache.read(key: key, maxAge: 20) {
+        let key = String(format: "%.2f,%.2f,%d", lat, lon, radiusNM) + receiver.cacheTag + FeedSettings.cacheTag
+        if let cached = NearbyCache.read(key: key, maxAge: FeedPacing.ceiling),
+           FeedPacing.isFresh(time: cached.time, source: cached.source, use: use, counts: ApiBudget.counts) {
             if let source = cached.source { await FeedHealth.shared.served(source, at: cached.time) }
             return NearbyResult(flights: cached.flights, total: cached.flights.count, time: cached.time)
         }
@@ -1048,14 +1053,15 @@ extension Flight {
 /// Transparent-background airline logos, downloaded once into the shared container so the widget
 /// can draw them synchronously. Only airline codes are ever sent, never a location.
 ///
-/// Sources, tried in order until one has a usable logo:
+/// Sources, tried in order until one has a usable logo (see `sources(for:slug:flavor:rasterizesSVG:)`):
 /// 1. Soaring Symbols (curated SVG icons, by ICAO or IATA via its MIT-licensed catalog), via jsDelivr.
 /// 2. Jxck-S/airline-logos on GitHub (transparent PNG logos by ICAO, two sets), via jsDelivr
-///    with raw.githubusercontent.com as a fallback.
-/// 3. sexym0nk3y/airline-logos on GitHub (PNG logos by ICAO), same hosts.
-/// 4. Kiwi.com's public logo CDN (by IATA).
-/// Everything except the curated icons must pass `isUsable` (a transparent background), so
-/// square tiles, placeholders and blank images are skipped.
+///    with raw.githubusercontent.com as a fallback. GitHub build only.
+/// 3. sexym0nk3y/airline-logos on GitHub (PNG logos by ICAO), same hosts. GitHub build only.
+/// 4. Kiwi.com's public logo CDN (by IATA). GitHub build only.
+/// The App Store build uses only the openly licensed Soaring Symbols icons; airlines without one
+/// get the airline-code tile. Everything except the curated icons must pass `isUsable` (a
+/// transparent background), so square tiles, placeholders and blank images are skipped.
 enum AirlineLogos {
     /// An airline to look up: its ICAO designator (preferred) and/or IATA code.
     struct Key: Hashable, Sendable {
@@ -1123,7 +1129,7 @@ enum AirlineLogos {
 
     // MARK: Sources
 
-    private struct Candidate {
+    struct Candidate: Equatable {
         /// Mirrors of the same file, tried in order while they fail (not on 404).
         var urls: [URL]
         /// Curated SVG: rasterized, and trusted without the transparency check.
@@ -1145,11 +1151,19 @@ enum AirlineLogos {
     }
 
     private static func candidates(for key: Key) async -> [Candidate] {
+        let slug = rasterizesSVG ? await SoaringSymbols.shared.slug(icao: key.icao, iata: key.iata) : nil
+        return sources(for: key, slug: slug)
+    }
+
+    /// Where to look for an airline's logo, in order. `slug` is the airline's Soaring Symbols
+    /// catalog entry, if it has one. The App Store build stops after Soaring Symbols.
+    static func sources(for key: Key, slug: String?, flavor: BuildFlavor = .current,
+                        rasterizesSVG: Bool = rasterizesSVG) -> [Candidate] {
         var list: [Candidate] = []
-        if rasterizesSVG, let slug = await SoaringSymbols.shared.slug(icao: key.icao, iata: key.iata),
-           let u = RemoteURL.make("\(SoaringSymbols.base)/dist/airlines", [slug, "icon.svg"]) {
+        if rasterizesSVG, let slug, let u = RemoteURL.make("\(SoaringSymbols.base)/dist/airlines", [slug, "icon.svg"]) {
             list.append(Candidate(urls: [u], isSVG: true))
         }
+        guard flavor == .github else { return list }
         if let icao = key.icao {
             list.append(github("Jxck-S/airline-logos", "flightaware_logos", "\(icao).png"))
             list.append(github("Jxck-S/airline-logos", "radarbox_logos", "\(icao).png"))
@@ -1413,11 +1427,32 @@ struct ServedSource: Equatable, Sendable {
 
 /// Community ADS-B aggregators with the same readsb JSON format. Requests go to the first healthy
 /// feed and fall back to the next, so a rate limit or outage on one doesn't blank the widget.
+/// Which feeds are used, and in what order, depends on the build (see `order(flavor:adsbFiOptIn:)`).
 enum LiveFeed: String, CaseIterable, Codable, Sendable {
-    /// adsb.fi open data: about one request per second, no daily cap.
+    /// adsb.fi open data: about one request per second, no daily cap; personal, non-commercial use.
     case adsbFi
-    /// adsb.lol: 500 requests per day per address.
+    /// adsb.lol (ODbL open data): 500 requests per day per address.
     case adsbLol
+
+    /// The public feeds to use, in order, after the user's own receiver and FlightDesk server.
+    /// - GitHub build: adsb.fi (no daily cap), then adsb.lol.
+    /// - App Store build: adsb.lol only, unless the user opted in to adsb.fi in Settings › Sources;
+    ///   then adsb.fi first (no daily cap, so adsb.lol's allowance is kept as the fallback).
+    static func order(flavor: BuildFlavor, adsbFiOptIn: Bool) -> [LiveFeed] {
+        switch flavor {
+        case .github: [.adsbFi, .adsbLol]
+        case .appStore: adsbFiOptIn ? [.adsbFi, .adsbLol] : [.adsbLol]
+        }
+    }
+
+    /// The feeds this build uses with the user's current settings.
+    static var enabled: [LiveFeed] { order(flavor: .current, adsbFiOptIn: FeedSettings.adsbFiOptIn) }
+
+    /// The first enabled feed that isn't resting (rate limited or at its daily reserve), if any.
+    static func leading(feeds: [LiveFeed] = enabled,
+                        pausedUntil: (ApiService) -> Date? = { ApiBudget.pausedUntil($0) }) -> LiveFeed? {
+        feeds.first { pausedUntil($0.service) == nil }
+    }
 
     var title: String {
         switch self {
@@ -1458,13 +1493,14 @@ enum LiveFeed: String, CaseIterable, Codable, Sendable {
     /// process) are never asked. When every feed is paused this throws `FeedError.resting` without
     /// a request. A 429 pauses that feed in `ApiBudget` at once, so the widget respects it too.
     static func fetchWithSource(_ url: (LiveFeed) -> URL?,
+                                feeds: [LiveFeed] = enabled,
                                 health: FeedHealth = .shared,
                                 pausedUntil: (ApiService) -> Date? = { ApiBudget.pausedUntil($0) },
                                 pause: (ApiService, TimeInterval) -> Void = { ApiBudget.pause($0, for: $1) },
                                 load: (URL) async throws -> (Data, URLResponse) = { try await FlightService.session.boundedData(from: $0) })
         async throws -> (data: Data, feed: LiveFeed) {
         var lastError: Error = URLError(.cannotFindHost)
-        let order = await health.order()
+        let order = await health.order(feeds)
         let usable = order.filter { pausedUntil($0.service) == nil }
         if usable.isEmpty, let until = order.compactMap({ pausedUntil($0.service) }).min() {
             throw FeedError.resting(until: until)
@@ -1509,10 +1545,11 @@ actor FeedHealth {
     private var receiverBenchedUntil = Date.distantPast
     private(set) var lastServed: ServedSource?
 
-    func order() -> [LiveFeed] {
+    /// `feeds` (the build's enabled feeds, in preference order) with recently failed ones last.
+    func order(_ feeds: [LiveFeed] = LiveFeed.enabled) -> [LiveFeed] {
         let now = Date()
-        let healthy = LiveFeed.allCases.filter { (benchedUntil[$0] ?? .distantPast) <= now }
-        let benched = LiveFeed.allCases.filter { !healthy.contains($0) }
+        let healthy = feeds.filter { (benchedUntil[$0] ?? .distantPast) <= now }
+        let benched = feeds.filter { !healthy.contains($0) }
         return healthy + benched   // still try benched feeds last rather than give up
     }
     func failed(_ feed: LiveFeed, for seconds: TimeInterval) { benchedUntil[feed] = Date().addingTimeInterval(seconds) }

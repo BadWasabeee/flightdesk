@@ -191,6 +191,17 @@ private extension Flight {
 }
 
 enum FlightDetailService {
+    /// Seconds between a flight detail's live position polls while nothing is rationed.
+    static let livePollInterval: TimeInterval = 8
+
+    /// Seconds between a flight detail's live position polls: `livePollInterval`, or the interactive
+    /// pace while a feed with a daily allowance (adsb.lol) would answer (see `FeedPacing`).
+    static func pollInterval(receiver: ReceiverSettings = .current, lead: LiveFeed? = LiveFeed.leading(),
+                             counts: @autoclosure () -> [ApiService: Int] = ApiBudget.counts) -> TimeInterval {
+        guard !receiver.isActive, let lead, lead.service.dailyLimit != nil else { return livePollInterval }
+        return max(livePollInterval, FeedPacing.minimumAge(for: .feed(lead), use: .interactive, counts: counts()))
+    }
+
     /// How often a track from the FlightDesk server is fetched again while a flight is shown.
     static let serverTrackRefresh: TimeInterval = 120
 
@@ -206,7 +217,9 @@ enum FlightDetailService {
             try await ReceiverFeed.report(hex: hex, observer: observer, settings: receiver)
         }, internet: {
             // Inside the search radius the shared nearby list already has this aircraft: no request.
-            if preferCache, let e = NearbyCache.latest(maxAge: 20), let f = e.flights.first(where: { $0.id == hex }) {
+            if preferCache, let e = NearbyCache.latest(maxAge: FeedPacing.ceiling),
+               FeedPacing.isFresh(time: e.time, source: e.source, use: .interactive, counts: ApiBudget.counts),
+               let f = e.flights.first(where: { $0.id == hex }) {
                 return AircraftReport(flight: f, squawk: f.squawk, onGround: false, positionTime: e.time)
             }
             let data = try await LiveFeed.fetch { $0.hexURL(hex) }

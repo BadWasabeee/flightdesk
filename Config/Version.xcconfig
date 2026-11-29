@@ -1,0 +1,6 @@
+// The version shown on the App Store (MARKETING_VERSION) and the build number
+// (CURRENT_PROJECT_VERSION), shared by every target. Every upload needs a new build number:
+//   ./build.sh --bump-build          increments CURRENT_PROJECT_VERSION
+//   ./build.sh --set-version 1.1.0   sets MARKETING_VERSION
+MARKETING_VERSION = 1.0.0
+CURRENT_PROJECT_VERSION = 1

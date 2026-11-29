@@ -214,7 +214,8 @@ final class RadarModel: ObservableObject {
         let settings = store.settings
         do {
             let result = try await FlightService.nearbyResult(lat: loc.lat, lon: loc.lon, radiusNM: settings.radius.nm,
-                                                              includeGA: settings.includeGA, limit: 250, enrich: 0)
+                                                              includeGA: settings.includeGA, limit: 250, enrich: 0,
+                                                              use: .interactive)
             let fresh = result.flights
             if fresh != live { live = fresh }
             // The list's own time: a cached or fallback list never looks newer than it is.

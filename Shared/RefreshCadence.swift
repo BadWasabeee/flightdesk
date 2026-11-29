@@ -1,6 +1,8 @@
 // How often the iPhone radar refetches, so it stays live on adsb.fi (no daily cap) but spreads out
-// adsb.lol's 500-a-day allowance when adsb.fi is down, and rests when every feed is paused.
-// Pure Foundation so it can be unit tested.
+// adsb.lol's 500-a-day allowance when adsb.lol serves (the App Store build's default feed, or when
+// adsb.fi is down), and rests when every feed is paused. The shared list cache is paced as well
+// (`FeedPacing`), so a faster poll than this never means more requests. Pure Foundation so it can
+// be unit tested.
 
 import Foundation
 
@@ -20,8 +22,9 @@ enum RefreshCadence {
     ///   - counts: today's requests per service (`ApiBudget.counts`).
     ///   - paused: services resting after a rate limit (`ApiBudget.pausedUntil`).
     ///   - lowPower: Low Power Mode is on, which doubles every interval.
+    ///   - feeds: the public feeds this build uses (`LiveFeed.enabled`).
     static func interval(source: DataSource?, counts: [ApiService: Int], paused: Set<ApiService>,
-                         lowPower: Bool = false) -> TimeInterval {
+                         lowPower: Bool = false, feeds: [LiveFeed] = LiveFeed.enabled) -> TimeInterval {
         var t: TimeInterval
         switch source {
         case .receiver?, .server?:
@@ -32,7 +35,9 @@ enum RefreshCadence {
             t = live
         }
         // Every internet feed is resting: polling faster would only hit the same limits.
-        if source != .receiver, source != .server, paused.contains(.adsbFi), paused.contains(.adsbLol) { t = max(t, resting) }
+        if source != .receiver, source != .server, !feeds.isEmpty, feeds.allSatisfy({ paused.contains($0.service) }) {
+            t = max(t, resting)
+        }
         return lowPower ? t * 2 : t
     }
 

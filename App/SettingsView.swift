@@ -462,6 +462,7 @@ struct SourcesSettings: View {
     @State private var receiverTest: ReceiverFeed.TestResult?
     @State private var served: ServedSource?
     @State private var serverActive = ServerSettings.current.isActive
+    @State private var adsbFiOptIn = FeedSettings.adsbFiOptIn
 
     var body: some View {
         Form {
@@ -491,6 +492,26 @@ struct SourcesSettings: View {
 
             FlightDeskServerSection(onChange: refreshData)
 
+            if FeedSettings.offersAdsbFiToggle() {
+                Section {
+                    Toggle(isOn: $adsbFiOptIn) {
+                        Text("Also use adsb.fi")
+                        Text("Faster updates with no daily limit. adsb.fi’s open data is for personal, non-commercial use only; turn this on only if that’s how you use FlightDesk.")
+                    }
+                    Link("adsb.fi open data terms", destination: URL(string: "https://github.com/adsbfi/opendata")!)
+                        .font(.callout)
+                } header: {
+                    Text("Public Feeds")
+                } footer: {
+                    Text("FlightDesk uses adsb.lol (open data, about 500 requests a day) and spreads them over the day, so the panel and widgets update every minute or two when nothing else is set up. Your receiver and FlightDesk server always come first.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .onChange(of: adsbFiOptIn) { _, on in
+                    FeedSettings.adsbFiOptIn = on
+                    refreshData()
+                }
+            }
+
             Section {
                 LabeledContent("Positions", value: positionsSummary)
                 if let served {
@@ -499,7 +520,7 @@ struct SourcesSettings: View {
                             .monospacedDigit()
                     }
                 }
-                ForEach(DataCredits.all.dropFirst()) { c in
+                ForEach(DataCredits.list(adsbFiOptIn: adsbFiOptIn).dropFirst()) { c in
                     LabeledContent(c.role) { Link(c.name, destination: c.url) }
                 }
             } header: {
@@ -554,9 +575,19 @@ struct SourcesSettings: View {
     }
 
     private var positionsSummary: String {
-        let internet = serverActive ? "your FlightDesk server, then adsb.fi and adsb.lol" : "adsb.fi and adsb.lol"
-        guard receiver.isActive else { return serverActive ? "Your FlightDesk server, then adsb.fi and adsb.lol" : "adsb.fi, then adsb.lol" }
-        return receiver.useAsOnlySource ? "Your receiver only" : "Your receiver, then \(internet)"
+        Self.positionsSummary(receiver: receiver, serverActive: serverActive,
+                              feeds: LiveFeed.order(flavor: .current, adsbFiOptIn: adsbFiOptIn))
+    }
+
+    /// e.g. "Your receiver, then your FlightDesk server, then adsb.fi, then adsb.lol".
+    static func positionsSummary(receiver: ReceiverSettings, serverActive: Bool, feeds: [LiveFeed]) -> String {
+        if receiver.isActive && receiver.useAsOnlySource { return "Your receiver only" }
+        var parts = [String]()
+        if receiver.isActive { parts.append("your receiver") }
+        if serverActive { parts.append("your FlightDesk server") }
+        parts += feeds.map(\.title)
+        if let first = parts.first, first.hasPrefix("your") { parts[0] = "Y" + first.dropFirst() }
+        return parts.joined(separator: ", then ")
     }
 
     private func testReceiver() {
@@ -768,17 +799,27 @@ struct DataCredits: Identifiable {
     let url: URL
     var id: String { role }
 
-    static let all: [DataCredits] = [
-        DataCredits(role: "Live positions", name: "adsb.fi and adsb.lol", url: URL(string: "https://adsb.fi")!),
+    /// The credits for this build with the user's current feed choice.
+    static var all: [DataCredits] { list(adsbFiOptIn: FeedSettings.adsbFiOptIn) }
+
+    static func list(flavor: BuildFlavor = .current, adsbFiOptIn: Bool) -> [DataCredits] {
+        let feeds = LiveFeed.order(flavor: flavor, adsbFiOptIn: adsbFiOptIn)
+        let positions = DataCredits(role: "Live positions", name: ListFormatter.localizedString(byJoining: feeds.map(\.title)),
+                                    url: URL(string: feeds.first == .adsbFi ? "https://adsb.fi" : "https://adsb.lol")!)
+        let logos = DataCredits(role: "Airline logos", name: flavor == .github ? "Soaring Symbols and others" : "Soaring Symbols",
+                                url: URL(string: "https://github.com/soaring-symbols/soaring-symbols")!)
+        return [positions] + others + [logos, airports]
+    }
+
+    private static let airports = DataCredits(role: "Airports", name: "OurAirports", url: URL(string: "https://ourairports.com")!)
+
+    private static let others: [DataCredits] = [
         DataCredits(role: "Routes and aircraft", name: "adsbdb", url: URL(string: "https://www.adsbdb.com")!),
         DataCredits(role: "Flight tracks", name: "OpenSky Network", url: URL(string: "https://opensky-network.org")!),
         DataCredits(role: "Airport weather", name: "aviationweather.gov", url: URL(string: "https://aviationweather.gov")!),
         DataCredits(role: "Aircraft photos", name: "Planespotters.net", url: URL(string: "https://www.planespotters.net")!),
         DataCredits(role: "Interesting aircraft", name: "plane-alert-db",
                     url: URL(string: "https://github.com/sdr-enthusiasts/plane-alert-db")!),
-        DataCredits(role: "Airline logos", name: "Soaring Symbols and others",
-                    url: URL(string: "https://github.com/soaring-symbols/soaring-symbols")!),
-        DataCredits(role: "Airports", name: "OurAirports", url: URL(string: "https://ourairports.com")!),
     ]
 }
 

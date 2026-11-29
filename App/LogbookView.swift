@@ -372,7 +372,8 @@ struct LogEntryDetail: View {
                     fact("Operator", entry.operatorName.isEmpty ? "—" : entry.operatorName)
                     if let e = alerts.database?[entry.hex] {
                         if !e.type.isEmpty { fact("Model", e.type) }
-                        fact("Category", [PlaneAlertDB.groupTitle(e.group), e.category].filter { !$0.isEmpty }.joined(separator: " · "))
+                        let category = PlaneAlertCategory.summary(category: e.category, group: e.group)
+                        if !category.isEmpty { fact("Category", category) }
                     }
                     fact("ICAO Hex", entry.hex.uppercased())
                 }

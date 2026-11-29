@@ -1,0 +1,11 @@
+// The AppStore build configuration (Mac App Store and App Store builds, see docs/APP_STORE.md).
+// Same as Release, plus:
+// - the APPSTORE compile condition (BuildFlavor.appStore): Soaring Symbols logos only, adsb.lol
+//   as the default live feed with adsb.fi opt-in;
+// - bundle identifiers from APPSTORE_BUNDLE_ID_PREFIX (set it in Local.xcconfig).
+// Signing (automatic, for an App Store Connect export) is set in project.yml.
+
+#include "Base.xcconfig"
+
+FD_ID_PREFIX = $(APPSTORE_BUNDLE_ID_PREFIX)
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) APPSTORE

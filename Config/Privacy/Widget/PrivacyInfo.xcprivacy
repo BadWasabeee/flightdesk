@@ -22,14 +22,19 @@
 			</array>
 		</dict>
 	</array>
+	<!-- Required-reason APIs used by this target (and by Shared/, which every target compiles).
+	     The Keychain (FlightDesk server token) isn't a required-reason API; no disk-space, boot-time
+	     or keyboard APIs are used. Used by both the Mac and iPhone targets. -->
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
 		<dict>
-			<!-- Settings and caches shared with the app through the app group (1C8F.1). -->
+			<!-- Settings and caches shared with the app through the app group (1C8F.1); the widget's own
+			     defaults only if the app group is unavailable (CA92.1). -->
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
 			<key>NSPrivacyAccessedAPITypeReasons</key>
 			<array>
+				<string>CA92.1</string>
 				<string>1C8F.1</string>
 			</array>
 		</dict>

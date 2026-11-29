@@ -65,7 +65,7 @@ enum IntentFlights {
         do {
             flights = try await FlightService.nearby(lat: area.lat, lon: area.lon, radiusNM: fetch,
                                                      includeGA: area.settings.includeGA,
-                                                     limit: limit, enrich: min(limit, 10))
+                                                     limit: limit, enrich: min(limit, 10), use: .interactive)
         } catch {
             fdLog.error("Intent fetch failed: \(error.localizedDescription)")
             throw FlightIntentError.unreachable
@@ -78,7 +78,8 @@ enum IntentFlights {
     static func everything() async throws -> (flights: [Flight], area: Area) {
         let area = try area()
         do {
-            let all = try await FlightService.allNearby(lat: area.lat, lon: area.lon, radiusNM: area.settings.radius.nm)
+            let all = try await FlightService.allNearby(lat: area.lat, lon: area.lon, radiusNM: area.settings.radius.nm,
+                                                    use: .interactive)
             return (all.sorted { $0.distance < $1.distance }, area)
         } catch {
             fdLog.error("Intent fetch failed: \(error.localizedDescription)")
