@@ -24,6 +24,13 @@ struct PanelRoot: View {
             .frame(width: 460)
             .fixedSize(horizontal: false, vertical: true)
             .modifier(PanelChrome(options: o))
+            // The panel sits on the desktop layer with no window controls, so give it an obvious way out.
+            .contextMenu {
+                Toggle("Keep Above Other Windows", isOn: $store.settings.keepOnTop)
+                Button("Settings…") { NSWorkspace.shared.open(URL(string: "flightdesk://settings/general")!) }
+                Divider()
+                Button("Hide Desktop Panel") { store.settings.showPanel = false }
+            }
     }
 }
 
