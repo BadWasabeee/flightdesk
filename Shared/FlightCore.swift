@@ -45,6 +45,13 @@ enum Shared {
         defaults.set(name, forKey: "placeName")
     }
 
+    /// True when the location follows the device ("Current Location"), false when it's pinned to a
+    /// chosen place, nil if never decided (see `LocationMode.initial`). Widgets read it for their hint.
+    static var followsDevice: Bool? {
+        get { defaults.object(forKey: "location.followsDevice") as? Bool }
+        set { defaults.set(newValue, forKey: "location.followsDevice") }
+    }
+
     /// True inside the unit-test runner, which has no app group.
     static let isRunningTests = NSClassFromString("XCTestCase") != nil
 
@@ -296,6 +303,8 @@ struct PanelModel: Equatable {
     var featuredIndex = 0
     var status = ""
     var placeName = ""
+    /// The place is pinned (chosen) rather than following the device: the header shows a pin, not an arrow.
+    var placePinned = false
     var radiusNM = 25
     var updated: Date?
     /// Runway phases of low flights (`ApproachAnalyzer.listPhase`), by flight ID.

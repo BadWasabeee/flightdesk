@@ -476,8 +476,15 @@ private struct RadarMap: View {
         }
         .onChange(of: framingKey, initial: true) {
             guard radar.framedKey != framingKey else { return }
+            let old = radar.framedObserver, sameRadius = radar.framedKey?.hasSuffix("|\(radiusNM)") == true
             radar.framedKey = framingKey
-            frameRadius()
+            radar.framedObserver = observer
+            // Following the device: keep the zoom, pan only if the user hasn't moved the map.
+            if radar.store.lastMoveFollowed, sameRadius, let old, let observer, let r = region {
+                follow(from: old, to: observer, in: r)
+            } else {
+                frameRadius()
+            }
         }
         .onChange(of: radar.recenterRequests) { frameRadius() }
         .onChange(of: radar.flights) { relabel() }
@@ -537,6 +544,14 @@ private struct RadarMap: View {
             && abs(f.lon - r.center.longitude) < r.span.longitudeDelta * 0.42
         guard !inside else { return }
         withAnimation(motion) { camera = .region(MKCoordinateRegion(center: coordinate(f.geoPoint), span: r.span)) }
+    }
+
+    /// Keeps the zoom and pans with the user's move, unless they've panned the map elsewhere.
+    private func follow(from old: GeoPoint, to new: GeoPoint, in r: MKCoordinateRegion) {
+        guard let c = MapFollow.center(current: GeoPoint(lat: r.center.latitude, lon: r.center.longitude),
+                                       latitudeDelta: r.span.latitudeDelta, longitudeDelta: r.span.longitudeDelta,
+                                       old: old, new: new) else { return }
+        withAnimation(motion) { camera = .region(MKCoordinateRegion(center: coordinate(c), span: r.span)) }
     }
 
     /// Fits the search-radius circle around the user.

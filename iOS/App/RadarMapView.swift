@@ -78,8 +78,15 @@ struct RadarMapView: View {
         .onAppear { relay.bind(radar) }
         .onChange(of: framingKey, initial: true) {
             guard radar.framedKey != framingKey else { return }
+            let old = radar.framedObserver, sameRadius = radar.framedKey?.hasSuffix("|\(radiusNM)") == true
             radar.framedKey = framingKey
-            frameNearby(animated: radar.mapRegion != nil)
+            radar.framedObserver = observer
+            // Following the device: keep the zoom, pan only if the user hasn't moved the map.
+            if store.lastMoveFollowed, sameRadius, let old, let observer, let r = region {
+                follow(from: old, to: observer, in: r)
+            } else {
+                frameNearby(animated: radar.mapRegion != nil)
+            }
         }
         .onChange(of: radar.flights) { relabel() }
         .onChange(of: radar.selection) { _, id in
@@ -206,6 +213,14 @@ struct RadarMapView: View {
               let r = region,
               let center = MapReveal.center(revealing: f.geoPoint, in: viewport(r)) else { return }
         move(MKCoordinateRegion(center: center.coordinate, span: r.span))
+    }
+
+    /// Keeps the zoom and pans with the user's move, unless they've panned the map elsewhere.
+    private func follow(from old: GeoPoint, to new: GeoPoint, in r: MKCoordinateRegion) {
+        guard let c = MapFollow.center(current: GeoPoint(lat: r.center.latitude, lon: r.center.longitude),
+                                       latitudeDelta: r.span.latitudeDelta, longitudeDelta: r.span.longitudeDelta,
+                                       old: old, new: new) else { return }
+        move(MKCoordinateRegion(center: c.coordinate, span: r.span))
     }
 
     private func frameNearby(animated: Bool) {

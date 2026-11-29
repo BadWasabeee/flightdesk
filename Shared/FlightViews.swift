@@ -1009,7 +1009,7 @@ struct PanelContent: View {
         HStack(spacing: 6) {
             if o.showHeader {
                 HStack(spacing: 4) {
-                    Image(systemName: "location.fill")
+                    Image(systemName: model.placePinned ? "mappin" : "location.fill")
                         .font(.system(size: m.headerSize - 2, weight: .bold))
                         .foregroundStyle(o.dimColor)
                         .shadow(color: o.glowEnabled ? o.theme.color.opacity(0.3) : .clear, radius: 2)

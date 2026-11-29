@@ -11,14 +11,12 @@ struct SettingsScreen: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Current location") { CurrentPlace(store: store) }
+                CurrentPlace(store: store)
                 LocationSearch(store: store)
             } header: {
                 Text("Location")
             } footer: {
-                Text(store.followsDevice
-                     ? "Follows your iPhone’s location whenever you open FlightDesk. Search for a place to keep it fixed."
-                     : "A fixed place. Use Current Location to follow your iPhone instead.")
+                LocationModeFooter(store: store)
             }
 
             Section {

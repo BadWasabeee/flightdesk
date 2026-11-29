@@ -37,11 +37,12 @@ struct FlightDeskApp: App {
             guard store.isPaused || !radar.isActive else { return }
             store.isPaused = false
             radar.setActive(true)
-            store.refreshDeviceLocationIfFollowing()
+            store.resumeFollowing()
             Task { await store.refresh() }
         case .background:
             store.isPaused = true
             radar.setActive(false)
+            store.suspendFollowing()
             store.reloadWidgets()
         @unknown default:
             break
