@@ -144,7 +144,8 @@ final class WidgetLayoutTests: XCTestCase {
     func testLongDistanceDropsDecimals() {
         var o = DisplayOptions()
         XCTAssertEqual(BoardFormat.longDistance(1104.4, o), "1,104NM")
-        XCTAssertEqual(BoardFormat.longDistance(42.25, o), o.distance(42.25))
+        XCTAssertEqual(BoardFormat.longDistance(42.25, o), "42NM", "whole numbers from 10, like every other distance")
+        XCTAssertEqual(BoardFormat.longDistance(4.24, o), "4.2NM")
         o.style = .standard; o.units = .metric
         XCTAssertEqual(BoardFormat.longDistance(1000, o), "1,852 km")
     }

@@ -139,7 +139,7 @@ final class MainWindowTests: XCTestCase {
     }
 
     func testVerticalSpeedText() {
-        XCTAssertEqual(FlightRowText.verticalSpeed(1_830, units: .imperial), "+1,800 ft/min")
+        XCTAssertEqual(FlightRowText.verticalSpeed(1_830, units: .imperial), "+1,800 fpm", "same unit as the detail and board")
         XCTAssertEqual(FlightRowText.verticalSpeed(-1_000, units: .metric), "−5.1 m/s")
         XCTAssertEqual(FlightRowText.verticalSpeed(100, units: .imperial), "Level")
     }

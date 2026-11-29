@@ -178,25 +178,14 @@ struct PanelMetrics: Equatable {
 // MARK: - Formatting helpers (board-specific; the shared formatters live in FlightCore)
 
 enum BoardFormat {
-    /// "+1,800FPM" / "+1,800 fpm", "+9.1M/S" / "+9.1 m/s"; "LEVEL" in cruise.
+    /// "+1,800FPM" / "+1,800 fpm", "+9.1M/S" / "+9.1 m/s"; "LEVEL" in cruise. See `MeasureFormat.verticalSpeed`.
     static func verticalSpeed(_ fpm: Double, _ o: DisplayOptions) -> String {
-        guard abs(fpm) > 300 else { return o.isStandard ? "Level" : "LEVEL" }
-        let sign = fpm > 0 ? "+" : "−"
-        if o.units == .metric {
-            let v = String(format: "%.1f", abs(fpm) * 0.00508)
-            return o.isStandard ? "\(sign)\(v) m/s" : "\(sign)\(v)M/S"
-        }
-        let v = (Int(abs(fpm) / 100) * 100).formatted()
-        return o.isStandard ? "\(sign)\(v) fpm" : "\(sign)\(v)FPM"
+        MeasureFormat.verticalSpeed(fpm, o)
     }
 
-    /// Long distances without the decimal: "1,104NM" / "1,104 nm".
+    /// "1,104NM" / "1,104 nm", "4.2NM" under 10. See `MeasureFormat.distance`.
     static func longDistance(_ nm: Double, _ o: DisplayOptions) -> String {
-        guard nm >= 100 else { return o.distance(nm) }
-        let metric = o.units == .metric
-        let v = Int((metric ? nm * 1.852 : nm).rounded()).formatted()
-        let u = metric ? (o.isStandard ? "km" : "KM") : (o.isStandard ? "nm" : "NM")
-        return o.isStandard ? "\(v) \(u)" : v + u
+        MeasureFormat.distance(nm, o)
     }
 
     /// Track over the ground: "095°".
@@ -233,7 +222,7 @@ enum BoardFormat {
         parts.append(f.aircraft?.model ?? f.typeCode)
         let climb = f.verticalRate > 300 ? ", climbing" : f.verticalRate < -300 ? ", descending" : ""
         parts.append("altitude \(o.altitude(f.altitude))\(climb)")
-        parts.append("\(o.distance(f.distance)) \(f.direction)")
+        parts.append("\(MeasureFormat.distance(f.distance, o)) \(f.direction)")
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
@@ -562,13 +551,23 @@ struct RefreshGlyph: View {
 // MARK: - Situation labels
 
 extension FlightSituation {
-    /// System colour: red for emergencies and hijack, orange for everything else.
-    var tint: Color { severity == .critical ? .red : .orange }
+    /// System colour: red for emergencies and hijack, grey for neutral notes, orange for everything else.
+    var tint: Color {
+        switch severity {
+        case .critical: .red
+        case .caution: .orange
+        case .info: .gray
+        }
+    }
 
-    /// The colour on a board: LED red or orange segments, or the system colour in the Standard style.
+    /// The colour on a board: LED red, orange or grey segments, or the system colour in the Standard style.
     func color(_ o: DisplayOptions) -> Color {
         guard !o.isStandard else { return tint }
-        return severity == .critical ? LEDTheme.red.color : Color(red: 1.0, green: 0.47, blue: 0.1)
+        switch severity {
+        case .critical: return LEDTheme.red.color
+        case .caution: return Color(red: 1.0, green: 0.47, blue: 0.1)
+        case .info: return Color(white: 0.6)
+        }
     }
 }
 
@@ -738,7 +737,7 @@ struct FeaturedView: View {
                 HStack {
                     LEDText(f.climbSymbol + o.altitude(f.altitude), 11)
                     Spacer(minLength: 4)
-                    LEDText(o.distance(f.distance) + " " + f.direction, 11).fixedSize()
+                    LEDText(MeasureFormat.distance(f.distance, o) + " " + f.direction, 11).fixedSize()
                 }
             }
         }
@@ -807,7 +806,7 @@ struct FeaturedView: View {
                 Spacer(minLength: 4)
                 LEDText(f.climbSymbol + o.altitude(f.altitude), 12).fixedSize()
                 LEDText(o.speed(f.speed), 12).fixedSize()
-                LEDText(o.distance(f.distance) + " " + f.direction, 12).fixedSize()
+                LEDText(MeasureFormat.distance(f.distance, o) + " " + f.direction, 12).fixedSize()
             }
         case .grid:
             VStack(alignment: .leading, spacing: 8) {
@@ -815,7 +814,7 @@ struct FeaturedView: View {
                 HStack(alignment: .top, spacing: 8) {
                     StatCell(label: "Altitude", value: f.climbSymbol + o.altitude(f.altitude), m: m, hero: hero)
                     StatCell(label: "Speed", value: o.speed(f.speed), m: m, hero: hero)
-                    StatCell(label: "From you", value: o.distance(f.distance) + " " + f.direction, m: m, hero: hero)
+                    StatCell(label: "From you", value: MeasureFormat.distance(f.distance, o) + " " + f.direction, m: m, hero: hero)
                 }
             }
         case .fullGrid:
@@ -827,7 +826,7 @@ struct FeaturedView: View {
                     StatCell(label: "Vertical", value: BoardFormat.verticalSpeed(f.verticalRate, o), m: m, hero: hero)
                 }
                 HStack(alignment: .top, spacing: 8) {
-                    StatCell(label: "From you", value: o.distance(f.distance) + " " + f.direction, m: m, hero: hero)
+                    StatCell(label: "From you", value: MeasureFormat.distance(f.distance, o) + " " + f.direction, m: m, hero: hero)
                     StatCell(label: "Track", value: BoardFormat.track(f.track), m: m, hero: hero)
                     if let left = BoardFormat.toGo(f) {
                         StatCell(label: "To go", value: BoardFormat.longDistance(left, o), m: m, hero: hero)
@@ -893,7 +892,7 @@ struct RowView: View {
                 .frame(minWidth: c.type, maxWidth: .infinity, alignment: .leading)
             LEDText(f.climbSymbol + o.altitude(f.altitude), size, dim: true)
                 .frame(width: c.altitude, alignment: .trailing)
-            LEDText(o.distance(f.distance), size)
+            LEDText(MeasureFormat.distance(f.distance, o), size)
                 .frame(width: c.distance, alignment: .trailing)
             LEDText(f.direction, size, dim: true)
                 .frame(width: c.direction, alignment: .leading)

@@ -47,23 +47,60 @@ enum RouteResolver {
     /// departure airport (keeping it during a diversion or return), else `hint` (a route the
     /// aircraft itself reported, e.g. over ACARS) when it fits them, else what the departure
     /// airport and the descent imply.
+    ///
+    /// When `hint` departs from the scheduled origin but names another destination, the
+    /// aircraft's own report wins: the schedule is likely another leg of a multi-leg number.
+    ///
+    /// A diversion is only reported once its signal has held over `tracker.requiredSamples`
+    /// consecutive samples of this aircraft, and is stated neutrally (`.landingElsewhere`) when
+    /// the evidence is weak (see `FlightSituation.assess`). Pass `tracker: nil` to skip the
+    /// persistence check (one-off checks and tests of the geometry alone).
     static func resolve(scheduled: RouteInfo?, flight f: Flight, departedFrom origin: Airport?,
-                        hint: RouteInfo? = nil) -> RouteResolution {
-        let r = resolveScheduled(scheduled, flight: f, departedFrom: origin)
+                        hint: RouteInfo? = nil, tracker: SituationTracker? = .shared, now: Date = Date()) -> RouteResolution {
+        var scheduled = scheduled
+        var acarsNote: String?
+        if let s = scheduled, let hint, let corrected = acarsCorrected(s, hint: hint, departedFrom: origin, flight: f) {
+            scheduled = corrected
+            acarsNote = "Destination reported by the aircraft over ACARS (the schedule said \(s.to.code))."
+        }
+        let evidence = FlightSituation.Evidence(departureConfirmed: origin != nil,
+                                                acarsConfirmsDestination: hint != nil && hint?.to.code == scheduled?.to.code)
+        var r = resolveScheduled(scheduled, flight: f, departedFrom: origin, evidence: evidence, tracker: tracker, now: now)
+        if r.note == nil, r.route != nil { r.note = acarsNote }
         guard r.route == nil || r.destinationEstimated, let hint, hint.from.code != hint.to.code,
               origin == nil || origin?.code == hint.from.code, FlightService.isPlausible(hint, for: f) else { return r }
         return RouteResolution(route: hint, note: "Route reported by the aircraft over ACARS.")
     }
 
-    private static func resolveScheduled(_ scheduled: RouteInfo?, flight f: Flight, departedFrom origin: Airport?) -> RouteResolution {
+    /// `scheduled` with the destination the aircraft reported over ACARS, when the report agrees
+    /// on the origin (and the recorded departure), disagrees on the destination, and fits the
+    /// live position. Nil when there's nothing to correct.
+    static func acarsCorrected(_ scheduled: RouteInfo, hint: RouteInfo, departedFrom origin: Airport?, flight f: Flight) -> RouteInfo? {
+        guard hint.from.code == scheduled.from.code, hint.to.code != scheduled.to.code, hint.to.code != hint.from.code,
+              origin == nil || origin?.code == hint.from.code else { return nil }
+        var corrected = scheduled
+        corrected.to = hint.to
+        // Descending toward the reported destination counts even where the en-route geometry wouldn't.
+        let landing = AirportDB.likelyDestination(for: f)?.code
+        guard landing == hint.to.code || FlightService.isPlausible(corrected, for: f) else { return nil }
+        return corrected
+    }
+
+    private static func resolveScheduled(_ scheduled: RouteInfo?, flight f: Flight, departedFrom origin: Airport?,
+                                         evidence: FlightSituation.Evidence, tracker: SituationTracker?, now: Date) -> RouteResolution {
         if let r = scheduled, origin == nil || origin?.code == r.from.code {
-            if let s = FlightSituation.path(for: f, route: r, departedFrom: origin) {
+            let raw = FlightSituation.path(for: f, route: r, departedFrom: origin)
+            if let s = confirmed(raw, flight: f, route: r, evidence: evidence, tracker: tracker, now: now) {
                 return RouteResolution(route: r, situation: s)
             }
-            if FlightService.isPlausible(r, for: f) { return RouteResolution(route: r) }
-            if origin != nil { return RouteResolution(route: r, note: "Origin confirmed by the recorded track.") }
+            // An unconfirmed diversion signal keeps the route, as a confirmed one would.
+            if raw != nil || FlightService.isPlausible(r, for: f) { return RouteResolution(route: r) }
+            if origin != nil {
+                return RouteResolution(route: r, note: "Departure airport matches the recorded track; the destination is from the airline schedule and isn’t confirmed.")
+            }
             return RouteResolution()
         }
+        tracker?.observe(hex: f.id, airport: nil, at: f.geoPoint, now: now)
         guard let origin else { return RouteResolution() }
         let lead = scheduled.map { "The scheduled route (\($0.from.code) → \($0.to.code)) doesn’t match the recorded track. " }
             ?? "No scheduled route. "
@@ -74,6 +111,19 @@ enum RouteResolver {
                                    destinationEstimated: true)
         }
         return RouteResolution(note: lead + "Origin from the recorded track.")
+    }
+
+    /// `raw` once it may be shown: a diversion signal must persist across consecutive samples
+    /// (`tracker`), then is stated as strongly as the evidence allows. Returns are kept as they
+    /// are: they already need a recorded departure.
+    private static func confirmed(_ raw: FlightSituation?, flight f: Flight, route r: RouteInfo,
+                                  evidence: FlightSituation.Evidence, tracker: SituationTracker?, now: Date) -> FlightSituation? {
+        let signal: String? = if case .diverting(let to, _)? = raw { to.code } else { nil }
+        if let tracker {
+            let persisted = tracker.observe(hex: f.id, airport: signal, at: f.geoPoint, now: now)
+            if signal != nil, !persisted { return nil }
+        }
+        return FlightSituation.assess(raw, flight: f, route: r, evidence: evidence)
     }
 
     /// The correction to store after a recorded track showed the flight departed `origin`, or nil

@@ -276,18 +276,23 @@ final class SpotterAlertTests: XCTestCase {
         let f = flight(hex: "ae07e1", callsign: "RCH123", reg: "05-5140", type: "C17", alt: 24_000, dist: 2.5)
         let entry = db["ae07e1"]
         let a = SpotterAlert(flight: f, rule: .interesting, label: "Military", entry: entry)
-        XCTAssertEqual(a.title, "Boeing C-17A Globemaster III overhead")
-        XCTAssertEqual(a.subtitle, "Military")
         var o = DisplayOptions()                            // LED style by default; alerts always use standard text
-        XCTAssertEqual(a.body(display: o), "RCH123 · 05-5140 · United States Air Force\n\(24_000.formatted()) ft · 2.5 nm NE")
+        XCTAssertEqual(a.title(display: o), "Boeing C-17A Globemaster III · 2.5 nm NE")
+        XCTAssertEqual(a.subtitle(display: o), "Military")
+        XCTAssertEqual(a.body(display: o), "RCH123 · 05-5140 · United States Air Force\n\(24_000.formatted()) ft")
         o.units = .metric
-        XCTAssertTrue(a.body(display: o).hasSuffix("4.6 km NE"))
+        XCTAssertEqual(a.title(display: o), "Boeing C-17A Globemaster III · 4.6 km NE")
+        o.units = .imperial
         let far = SpotterAlert(flight: flight(type: "", dist: 9), rule: .proximity, label: "Close approach", entry: nil)
-        XCTAssertEqual(far.title, "Aircraft nearby")
-        XCTAssertEqual(far.subtitle, "Close approach")
-        let mayday = SpotterAlert(flight: flight(type: "B738", dist: 2), rule: .emergency, label: "Emergency · squawk 7700", entry: nil)
-        XCTAssertEqual(mayday.title, "Emergency · squawk 7700", "emergencies lead with the squawk")
-        XCTAssertEqual(mayday.subtitle, "B738 overhead")
+        XCTAssertEqual(far.title(display: o), "Aircraft · 9.0 nm NE")
+        XCTAssertEqual(far.subtitle(display: o), "Close approach")
+        let mayday = SpotterAlert(flight: flight(type: "B738", dist: 0.6), rule: .emergency, label: "Emergency · squawk 7700", entry: nil)
+        XCTAssertEqual(mayday.title(display: o), "Emergency · squawk 7700", "emergencies lead with the squawk")
+        XCTAssertEqual(mayday.subtitle(display: o), "B738 · overhead")
+        // The aircraft lookup's model beats the bare type code.
+        var named = flight(type: "A21N", dist: 5.5)
+        named.aircraft = AircraftInfo(model: "Airbus A321neo", owner: nil)
+        XCTAssertEqual(SpotterAlert(flight: named, rule: .heavy, label: "", entry: nil).title(display: o), "Airbus A321neo · 5.5 nm NE")
     }
 
     func testWatchKindCopyIsComplete() {
